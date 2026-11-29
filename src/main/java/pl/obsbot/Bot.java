@@ -77,7 +77,7 @@ public class Bot {
     private Integer autoBaseY;
     private record PBlock(BlockPos pos, Direction.Axis axis) {}
     private final List<PBlock> portalBlocks = new ArrayList<>();
-    private int obsSeen, frameSeen, underSeen;
+    private int obsSeen, frameSeen, underSeen, portalOutTicks;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
 
@@ -116,7 +116,7 @@ public class Bot {
         skip.clear();
         autoBaseY = null;
         info("Start");
-        if (inNether()) { scanWait = 0; refreshPortalBlocks(); go(Stage.MINE); } else go(Stage.HOME_SEND);
+        if (inNether()) { scanWait = 0; refreshPortalBlocks(); portalOutTicks = 0; go(Stage.MINE); } else go(Stage.HOME_SEND);
     }
 
     public void stop(String why) {
@@ -402,6 +402,7 @@ public class Bot {
             scanWait = 0;
             mineTicks = walkTicks = 0;
             refreshPortalBlocks();
+            portalOutTicks = 0;
             info("W Netherze - szukam obsydianu");
             go(Stage.MINE);
         }
@@ -439,6 +440,7 @@ public class Bot {
         }
         if (repairWait > 0) { repairWait--; return; }
         if (portalBlocks.isEmpty() && ticks % 20 == 1) refreshPortalBlocks();
+        if (leavePortal(p)) return; // stoisz w portalu = po kilku sekundach wróci do Overworldu
         p.getInventory().selectedSlot = 0;
         if (cfg.repair && repairTicks >= cfg.repairMin * 1200) { sendRepair(p); repairWait = 10; return; }
         if (pickOk(p.getInventory().getStack(0))) {
@@ -574,6 +576,24 @@ public class Bot {
         Box bb = p.getBoundingBox();
         return pos.getX() >= MathHelper.floor(bb.minX) && pos.getX() <= MathHelper.floor(bb.maxX)
                 && pos.getZ() >= MathHelper.floor(bb.minZ) && pos.getZ() <= MathHelper.floor(bb.maxZ);
+    }
+
+    /** Wychodzi z portalu na bok (prostopadle do jego płaszczyzny), żeby nie przeniosło z powrotem do Overworldu. */
+    private boolean leavePortal(ClientPlayerEntity p) {
+        if (!inPortal(p) || ++portalOutTicks > 400) return false;
+        BlockPos b = p.getBlockPos();
+        var st = mc.world.getBlockState(b);
+        if (!st.isOf(Blocks.NETHER_PORTAL)) st = mc.world.getBlockState(b.up());
+        Direction.Axis ax = st.contains(Properties.HORIZONTAL_AXIS) ? st.get(Properties.HORIZONTAL_AXIS) : Direction.Axis.X;
+        Direction d = ax == Direction.Axis.X ? Direction.SOUTH : Direction.EAST;
+        if (!passable(b.offset(d, 1)) || !passable(b.offset(d, 2))) d = d.getOpposite();
+        walkTo(new Vec3d(p.getX() + d.getOffsetX() * 3, p.getY(), p.getZ() + d.getOffsetZ() * 3));
+        return true;
+    }
+
+    private boolean passable(BlockPos pos) {
+        return mc.world.getBlockState(pos).getCollisionShape(mc.world, pos).isEmpty()
+                && mc.world.getBlockState(pos.up()).getCollisionShape(mc.world, pos.up()).isEmpty();
     }
 
     /** Zapamiętuje bloki portalu wokół gracza (do ochrony całej ramki, łącznie z narożnikami). */
