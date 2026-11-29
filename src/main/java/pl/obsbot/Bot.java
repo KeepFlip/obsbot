@@ -29,6 +29,9 @@ import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkStatus;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -54,6 +57,8 @@ public class Bot {
     private static final Pattern HOME_NAME = Pattern.compile("Domek #1(?!\\d)");
     private static final double REACH = 4.4;
     private static final int MAX_FAILS = 8;
+    private static final int MARGIN = 2; // bot kopie też obsydian do 2 bloków poza obrysem pola
+    private static final Direction[] H = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
 
     private final ObsBotConfig cfg;
     private final MinecraftClient mc = MinecraftClient.getInstance();
@@ -74,6 +79,9 @@ public class Bot {
     private boolean lowRepairTried;
     private int leaveDx, leaveDz;
     private int scanTotal, scanSkipped, scanFrame, skipRetries;
+    private List<BlockPos> path;
+    private int pathIdx;
+    private BlockPos pathFor;
     private double lastWalkDist = Double.MAX_VALUE;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
@@ -495,6 +503,7 @@ public class Bot {
             target = pickTarget(p);
             mineTicks = walkTicks = 0;
             lastWalkDist = Double.MAX_VALUE;
+            path = null;
             if (stage == Stage.OFF) return;
             if (target == null) {
                 scanWait = 10;
@@ -515,14 +524,99 @@ public class Bot {
             p.swingHand(Hand.MAIN_HAND);
             if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
         } else {
-            if (!walkTo(Vec3d.ofCenter(target))) { skip.add(target); target = null; return; } // lawa/dziura - pomiń ten blok
-            walkTicks++;
-            if (walkTicks % 40 == 0) { // brak postępu przez 2 s (np. przeszkoda/ramka) - pomiń blok zamiast podskakiwać
-                double d = Math.hypot(target.getX() + 0.5 - p.getX(), target.getZ() + 0.5 - p.getZ());
-                if (lastWalkDist - d < 0.5) { skip.add(target); target = null; info("Nie mogę dojść do bloku - pomijam"); return; }
-                lastWalkDist = d;
+            // brak bezpośredniego dostępu: znajdź miejsce, z którego da się trafić w blok, i dojdź tam ścieżką
+            if (++walkTicks > 20 * 25) { skip.add(target); target = null; path = null; info("Za długo idę do bloku - pomijam"); return; }
+            if (path == null || !target.equals(pathFor)) {
+                path = findPath(p, target);
+                pathFor = target;
+                pathIdx = 0;
+                if (path == null) { skip.add(target); target = null; info("Brak dojścia do bloku - pomijam"); return; }
+            }
+            if (followPath(p)) path = null; // doszliśmy - w następnym ticku powinien być już widok na blok
+        }
+    }
+
+    // ---------- prosta nawigacja (BFS po blokach) ----------
+
+    private boolean passable(BlockPos pos) {
+        BlockState s = mc.world.getBlockState(pos);
+        if (s.isOf(Blocks.FIRE) || s.isOf(Blocks.SOUL_FIRE)) return false;
+        return s.getCollisionShape(mc.world, pos).isEmpty() && s.getFluidState().isEmpty();
+    }
+
+    /** Czy gracz może stać z nogami w tym bloku (2 wolne bloki, solidna podłoga, bez lawy obok). */
+    private boolean walkable(BlockPos feet) {
+        if (!passable(feet) || !passable(feet.up())) return false;
+        BlockPos below = feet.down();
+        BlockState bs = mc.world.getBlockState(below);
+        if (bs.getCollisionShape(mc.world, below).isEmpty() || bs.isOf(Blocks.MAGMA_BLOCK)) return false;
+        for (Direction d : H) {
+            if (mc.world.getBlockState(feet.offset(d)).getFluidState().isIn(FluidTags.LAVA)) return false;
+        }
+        return true;
+    }
+
+    private boolean goodSpot(ClientPlayerEntity p, BlockPos feet, BlockPos target) {
+        Vec3d eye = new Vec3d(feet.getX() + 0.5, feet.getY() + 1.62, feet.getZ() + 0.5);
+        Vec3d tc = Vec3d.ofCenter(target);
+        if (eye.squaredDistanceTo(tc) > 4.0 * 4.0) return false;
+        BlockHitResult r = mc.world.raycast(new RaycastContext(eye, tc,
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+        return r.getType() == HitResult.Type.BLOCK && r.getBlockPos().equals(target);
+    }
+
+    /** Najkrótsza ścieżka (w krokach) do miejsca, z którego widać i można kopnąć blok. null = brak dojścia. */
+    private List<BlockPos> findPath(ClientPlayerEntity p, BlockPos target) {
+        BlockPos start = p.getBlockPos();
+        ArrayDeque<BlockPos> q = new ArrayDeque<>();
+        HashMap<BlockPos, BlockPos> parent = new HashMap<>();
+        q.add(start);
+        parent.put(start, start);
+        int nodes = 0;
+        while (!q.isEmpty() && nodes++ < 3000) {
+            BlockPos c = q.poll();
+            if (goodSpot(p, c, target)) {
+                ArrayList<BlockPos> out = new ArrayList<>();
+                BlockPos cur = c;
+                while (!cur.equals(start)) { out.add(0, cur); cur = parent.get(cur); }
+                out.add(0, start);
+                return out;
+            }
+            for (Direction d : H) {
+                BlockPos n = c.offset(d);
+                if (Math.abs(n.getX() - start.getX()) > 14 || Math.abs(n.getZ() - start.getZ()) > 14) continue;
+                BlockPos nxt = null;
+                if (walkable(n)) {
+                    nxt = n;
+                } else if (passable(c.up(2)) && walkable(n.up())) {
+                    nxt = n.up();                                   // krok w górę
+                } else if (passable(n) && passable(n.up())) {
+                    for (int k = 1; k <= 3; k++) {                  // zejście w dół (do 3 bloków)
+                        BlockPos m = n.down(k);
+                        if (walkable(m)) { nxt = m; break; }
+                        if (!passable(m)) break;
+                    }
+                }
+                if (nxt != null && !parent.containsKey(nxt)) {
+                    parent.put(nxt, c);
+                    q.add(nxt);
+                }
             }
         }
+        return null;
+    }
+
+    /** true gdy doszliśmy do końca ścieżki. */
+    private boolean followPath(ClientPlayerEntity p) {
+        while (pathIdx < path.size()) {
+            BlockPos n = path.get(pathIdx);
+            boolean last = pathIdx == path.size() - 1;
+            double dx = n.getX() + 0.5 - p.getX(), dz = n.getZ() + 0.5 - p.getZ();
+            if (Math.hypot(dx, dz) < (last ? 0.25 : 0.5) && Math.abs(n.getY() - p.getY()) < 1.2) { pathIdx++; continue; }
+            walkTo(new Vec3d(n.getX() + 0.5, n.getY(), n.getZ() + 0.5), false);
+            return false;
+        }
+        return true;
     }
 
     private String scanInfo() {
@@ -551,6 +645,7 @@ public class Bot {
             int x1 = Math.min(a.getX(), b.getX()), x2 = Math.max(a.getX(), b.getX());
             int y1 = Math.min(a.getY(), b.getY()), y2 = Math.max(a.getY(), b.getY());
             int z1 = Math.min(a.getZ(), b.getZ()), z2 = Math.max(a.getZ(), b.getZ());
+            x1 -= MARGIN; x2 += MARGIN; y1 -= MARGIN; y2 += MARGIN; z1 -= MARGIN; z2 += MARGIN;
             long vol = (long) (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1);
             if (vol > 300_000) { stop("Pole za duże (>300 000 bloków)"); return null; }
             for (int x = x1; x <= x2; x++)
