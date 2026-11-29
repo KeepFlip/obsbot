@@ -73,6 +73,7 @@ public class Bot {
     private int repairTicks, repairWait, collectId = -1, collectTicks;
     private boolean lowRepairTried;
     private int leaveDx, leaveDz;
+    private int scanTotal, scanSkipped, scanFrame, skipRetries;
     private double lastWalkDist = Double.MAX_VALUE;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
@@ -110,6 +111,7 @@ public class Bot {
         ignoredItems.clear();
         target = null;
         skip.clear();
+        skipRetries = 0;
         info("Start");
         if (inNether()) { scanWait = 0; go(Stage.MINE); } else go(Stage.HOME_SEND);
     }
@@ -393,11 +395,12 @@ public class Bot {
             cycles++;
             failCount = 0;
             skip.clear();
+            skipRetries = 0;
             target = null;
             scanWait = 0;
             mineTicks = walkTicks = 0;
-            info("W Netherze - wychodzę z portalu");
-            go(Stage.LEAVE_PORTAL);
+            if (cfg.protectFrame) { info("W Netherze - wychodzę z portalu"); go(Stage.LEAVE_PORTAL); }
+            else { info("W Netherze - szukam obsydianu"); go(Stage.MINE); }
         }
     }
 
@@ -417,7 +420,7 @@ public class Bot {
         if (ticks > 5 && !nearPortal(p, 2)) { info("Szukam obsydianu"); go(Stage.MINE); return; }
         if (ticks > 120) { go(Stage.MINE); return; }
         if (ticks == 50) { leaveDx = -leaveDx; leaveDz = -leaveDz; } // zablokowane z jednej strony - spróbuj z drugiej
-        walkTo(new Vec3d(p.getX() + leaveDx * 5, p.getY(), p.getZ() + leaveDz * 5));
+        walkTo(new Vec3d(p.getX() + leaveDx * 5, p.getY(), p.getZ() + leaveDz * 5), false);
     }
 
     private boolean nearPortal(ClientPlayerEntity p, int r) {
@@ -497,7 +500,8 @@ public class Bot {
                 scanWait = 10;
                 if (ticks < 60) return;                              // chwila na załadowanie świata po portalu
                 if (!fieldLoaded() && ticks < 20 * 60) { approachField(p); return; } // pole jeszcze niezaładowane - idź w jego stronę
-                finishTrip("Pole wykopane - wracam /home");
+                if (!skip.isEmpty() && skipRetries < 2) { skipRetries++; skip.clear(); scanWait = 0; return; } // druga próba pominiętych
+                finishTrip("Brak obsydianu w polu (" + scanInfo() + ") - wracam /home");
                 return;
             }
             info("Cel: obsydian " + target.toShortString());
@@ -505,6 +509,7 @@ public class Bot {
 
         BlockHitResult hit = rayTo(p, target);
         if (hit != null && p.getEyePos().distanceTo(hit.getPos()) <= REACH) {
+            if (!safeBreak(p, target)) { skip.add(target); target = null; return; }
             lookAt(hit.getPos());
             mc.interactionManager.updateBlockBreakingProgress(target, hit.getSide());
             p.swingHand(Hand.MAIN_HAND);
@@ -520,6 +525,19 @@ public class Bot {
         }
     }
 
+    private String scanInfo() {
+        return "obsydianu w polu: " + scanTotal + ", pominięte: " + scanSkipped + (cfg.protectFrame ? ", ramka: " + scanFrame : "");
+    }
+
+    /** Nie kop bloku pod własnymi nogami, jeśli pod nim jest pustka albo lawa (spadek). */
+    private boolean safeBreak(ClientPlayerEntity p, BlockPos t) {
+        if (t.getY() >= p.getBlockPos().getY()) return true;
+        if (Math.abs(t.getX() + 0.5 - p.getX()) >= 0.8 || Math.abs(t.getZ() + 0.5 - p.getZ()) >= 0.8) return true;
+        BlockPos b = t.down();
+        BlockState below = mc.world.getBlockState(b);
+        return !below.getCollisionShape(mc.world, b).isEmpty() && !below.getFluidState().isIn(FluidTags.LAVA);
+    }
+
     /** Pole z /pole-1 i /pole-2 ma pierwszeństwo; gdy puste lub niezaładowane, szuka obsydianu wokół siebie. */
     private BlockPos pickTarget(ClientPlayerEntity p) {
         BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
@@ -527,6 +545,7 @@ public class Bot {
         BlockPos bestVis = null, bestAny = null;
         double dv = Double.MAX_VALUE, da = Double.MAX_VALUE;
         BlockPos.Mutable m = new BlockPos.Mutable();
+        scanTotal = scanSkipped = scanFrame = 0;
 
         if (a != null && b != null) {
             int x1 = Math.min(a.getX(), b.getX()), x2 = Math.max(a.getX(), b.getX());
@@ -539,8 +558,11 @@ public class Bot {
                     for (int z = z1; z <= z2; z++) {
                         m.set(x, y, z);
                         if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                        if (skip.contains(m) || isPortalFrame(m) || !exposed(m)) continue;
+                        scanTotal++;
+                        if (skip.contains(m)) { scanSkipped++; continue; }
+                        if (cfg.protectFrame && isPortalFrame(m)) { scanFrame++; continue; }
                         double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
+                        if (!exposed(m)) d += 10000; // zakopane na koniec kolejki
                         if (d < da) { da = d; bestAny = m.toImmutable(); }
                         if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
                     }
@@ -561,8 +583,8 @@ public class Bot {
                 for (int dz = -16; dz <= 16; dz++) {
                     m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
                     if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                    if (skip.contains(m) || isPortalFrame(m) || !exposed(m)) continue;
-                    double d = m.getSquaredDistance(c);
+                    if (skip.contains(m) || (cfg.protectFrame && isPortalFrame(m))) continue;
+                    double d = m.getSquaredDistance(c) + (exposed(m) ? 0 : 10000);
                     if (d < bd) { bd = d; best = m.toImmutable(); }
                 }
         return best;
@@ -673,7 +695,7 @@ public class Bot {
 
     private BlockHitResult rayTo(ClientPlayerEntity p, BlockPos t) {
         BlockHitResult r = mc.world.raycast(new RaycastContext(p.getEyePos(), Vec3d.ofCenter(t),
-                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
         if (r.getType() == HitResult.Type.BLOCK && r.getBlockPos().equals(t)) return r;
         return null;
     }
@@ -688,14 +710,16 @@ public class Bot {
     }
 
     /** Idzie w stronę punktu. Zwraca false, gdy przed botem jest lawa/dziura (wtedy nie idzie). */
-    private boolean walkTo(Vec3d t) {
+    private boolean walkTo(Vec3d t) { return walkTo(t, true); }
+
+    private boolean walkTo(Vec3d t, boolean checkDanger) {
         ClientPlayerEntity p = mc.player;
         double dx = t.x - p.getX(), dz = t.z - p.getZ();
         float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90f;
         p.setYaw(yaw);
         p.setPitch(10f);
         double r = Math.toRadians(yaw);
-        if (cfg.lavaStop && danger(p, -Math.sin(r), Math.cos(r))) {
+        if (checkDanger && cfg.lavaStop && danger(p, -Math.sin(r), Math.cos(r))) {
             release();
             return false;
         }
