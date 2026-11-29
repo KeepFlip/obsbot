@@ -10,6 +10,7 @@ import net.minecraft.entity.ItemEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.tag.FluidTags;
+import net.minecraft.state.property.Properties;
 import net.minecraft.screen.GenericContainerScreenHandler;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
@@ -74,7 +75,9 @@ public class Bot {
     private int repairTicks, repairWait, collectId = -1, collectTicks;
     private boolean lowRepairTried;
     private Integer autoBaseY;
-    private final List<BlockPos> portalBlocks = new ArrayList<>();
+    private record PBlock(BlockPos pos, Direction.Axis axis) {}
+    private final List<PBlock> portalBlocks = new ArrayList<>();
+    private int obsSeen, frameSeen, underSeen;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
 
@@ -464,7 +467,7 @@ public class Bot {
                 scanWait = 10;
                 if (ticks < 60) return;                              // chwila na załadowanie świata po portalu
                 if (!fieldLoaded() && ticks < 20 * 60) { approachField(p); return; } // pole jeszcze niezaładowane - idź w jego stronę
-                finishTrip("Pole wykopane - wracam /home");
+                finishTrip("Brak celu - wracam /home (obsydian: " + obsSeen + ", ramka: " + frameSeen + ", pod nogami: " + underSeen + ", pominięte: " + skip.size() + ")");
                 return;
             }
             info("Cel: obsydian " + target.toShortString());
@@ -489,6 +492,7 @@ public class Bot {
 
     /** Pole z /pole-1 i /pole-2 ma pierwszeństwo; gdy puste lub niezaładowane, szuka obsydianu wokół siebie. */
     private BlockPos pickTarget(ClientPlayerEntity p) {
+        obsSeen = frameSeen = underSeen = 0;
         BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
         Vec3d eye = p.getEyePos();
         BlockPos bestVis = null, bestAny = null;
@@ -510,7 +514,10 @@ public class Bot {
                     for (int z = z1; z <= z2; z++) {
                         m.set(x, y, z);
                         if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                        if (skip.contains(m) || isPortalFrame(m) || underFeet(p, m)) continue;
+                        obsSeen++;
+                        if (skip.contains(m)) continue;
+                        if (isPortalFrame(m)) { frameSeen++; continue; }
+                        if (underFeet(p, m)) { underSeen++; continue; }
                         double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
                         if (d < da) { da = d; bestAny = m.toImmutable(); }
                         if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
@@ -548,7 +555,10 @@ public class Bot {
                 for (int dz = -16; dz <= 16; dz++) {
                     m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
                     if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                    if (skip.contains(m) || isPortalFrame(m) || underFeet(p, m)) continue;
+                    obsSeen++;
+                    if (skip.contains(m)) continue;
+                    if (isPortalFrame(m)) { frameSeen++; continue; }
+                    if (underFeet(p, m)) { underSeen++; continue; }
                     int y = m.getY();
                     int rank = y == base ? 1000 : y < base ? 1001 : y - base - 1;
                     double d = m.getSquaredDistance(c);
@@ -577,16 +587,25 @@ public class Bot {
             for (int dy = -8; dy <= 8; dy++)
                 for (int dz = -12; dz <= 12; dz++) {
                     m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
-                    if (mc.world.getBlockState(m).isOf(Blocks.NETHER_PORTAL)) portalBlocks.add(m.toImmutable());
+                    var st = mc.world.getBlockState(m);
+                    if (st.isOf(Blocks.NETHER_PORTAL)) {
+                        Direction.Axis ax = st.contains(Properties.HORIZONTAL_AXIS) ? st.get(Properties.HORIZONTAL_AXIS) : Direction.Axis.X;
+                        portalBlocks.add(new PBlock(m.toImmutable(), ax));
+                    }
                 }
     }
 
-    /** Obsydian w odległości <= 1 (także po skosie = narożniki) od bloku portalu to ramka - nie ruszamy,
-     *  bo zepsujemy drogę powrotną. */
+    /** Ramka portalu: obsydian w płaszczyźnie portalu, w odległości <= 1 (także po skosie = narożniki) od bloku portalu.
+     *  Obsydian przed/za portalem (poza płaszczyzną) NIE jest ramką. */
     private boolean isPortalFrame(BlockPos pos) {
-        for (BlockPos q : portalBlocks) {
-            if (Math.abs(q.getX() - pos.getX()) <= 1 && Math.abs(q.getY() - pos.getY()) <= 1
-                    && Math.abs(q.getZ() - pos.getZ()) <= 1) return true;
+        for (PBlock q : portalBlocks) {
+            BlockPos b = q.pos();
+            if (Math.abs(b.getY() - pos.getY()) > 1) continue;
+            if (q.axis() == Direction.Axis.X) {
+                if (pos.getZ() == b.getZ() && Math.abs(b.getX() - pos.getX()) <= 1) return true;
+            } else {
+                if (pos.getX() == b.getX() && Math.abs(b.getZ() - pos.getZ()) <= 1) return true;
+            }
         }
         for (Direction d : Direction.values()) {
             if (mc.world.getBlockState(pos.offset(d)).isOf(Blocks.NETHER_PORTAL)) return true;
