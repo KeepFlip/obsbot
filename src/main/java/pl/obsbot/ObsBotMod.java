@@ -31,7 +31,7 @@ public class ObsBotMod implements ClientModInitializer {
         cfg = ObsBotConfig.load();
         bot = new Bot(cfg);
 
-        openKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.obsbot.open", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F8, "category.obsbot"));
+        openKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.obsbot.open", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_F9, "category.obsbot"));
         stopKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.obsbot.stop", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_J, "category.obsbot"));
 
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
