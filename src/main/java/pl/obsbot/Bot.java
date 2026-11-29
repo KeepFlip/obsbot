@@ -57,7 +57,7 @@ public class Bot {
     private static final Pattern HOME_NAME = Pattern.compile("Domek #1(?!\\d)");
     private static final double REACH = 4.4;
     private static final int MAX_FAILS = 8;
-    private static final int MARGIN = 2; // bot kopie też obsydian do 2 bloków poza obrysem pola
+    private static final int MARGIN = 0; // kopie WYŁĄCZNIE wewnątrz pola z /pole-1 i /pole-2 (bez marginesu)
     private static final Direction[] H = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
 
     private final ObsBotConfig cfg;
