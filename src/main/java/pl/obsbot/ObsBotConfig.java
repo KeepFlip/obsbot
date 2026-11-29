@@ -16,6 +16,7 @@ public class ObsBotConfig {
     public int minHealth = 6;
     public boolean lavaStop = true;
     public boolean collect = true;
+    public boolean autoDetect = true;
     public boolean repair = false;
     public int repairMin = 10;
 
