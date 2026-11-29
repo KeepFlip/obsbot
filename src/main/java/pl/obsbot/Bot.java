@@ -2,6 +2,8 @@ package pl.obsbot;
 
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.DeathScreen;
+import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.entity.ItemEntity;
@@ -23,6 +25,7 @@ import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.ChunkStatus;
 
 import java.util.HashSet;
 import java.util.List;
@@ -30,14 +33,17 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Cykl: /home (Domek #1) -> [enderchest: kilof] -> [skrzynka: obsydian] -> portal -> nether -> kopanie pola -> /home -> ...
+ * Cykl: /home (Domek #1) -> [enderchest: kilof] -> [skrzynka: obsydian] -> portal -> nether -> kopanie -> zbieranie -> /home -> ...
+ * Błędy nie wyłączają bota: robi ponowienie cyklu (max 8 błędów pod rząd). Zatrzymuje się tylko przy twardych problemach
+ * (brak kilofa, pełna skrzynka, rozłączenie, ręczny stop).
  */
 public class Bot {
     public enum Stage {
         OFF("Wyłączony"), HOME_SEND("Wysyłam /home"), HOME_MENU("Menu /home"), HOME_WAIT("Czekam po /home"),
         HOME_DECIDE("Sprawdzam stan"), WALK_ENDER("Idę do enderchesta"), ENDER("Enderchest"),
         WALK_CHEST("Idę do skrzynki"), CHEST("Odkładam obsydian"), TO_PORTAL("Idę do portalu"),
-        PORTAL_WAIT("Czekam w portalu"), NETHER_WAIT("Nether - ładowanie"), COLLECT("Zbieram obsydian z podłogi"), MINE("Kopię obsydian");
+        PORTAL_WAIT("Czekam w portalu"), NETHER_WAIT("Nether - ładowanie"),
+        COLLECT("Zbieram obsydian z podłogi"), MINE("Kopię obsydian"), RECOVER("Ponawiam po błędzie");
 
         public final String label;
         Stage(String l) { label = l; }
@@ -45,6 +51,7 @@ public class Bot {
 
     private static final Pattern HOME_NAME = Pattern.compile("Domek #1(?!\\d)");
     private static final double REACH = 4.4;
+    private static final int MAX_FAILS = 8;
 
     private final ObsBotConfig cfg;
     private final MinecraftClient mc = MinecraftClient.getInstance();
@@ -55,8 +62,9 @@ public class Bot {
     public int mined, cycles;
     public BlockPos target;
 
-    private int ticks, sub, retries, mineTicks, walkTicks, lastClick;
-    private boolean enderTried, chestTried, walking;
+    private int ticks, sub, retries, mineTicks, walkTicks, lastClick, scanWait;
+    private int failCount, nullTicks, deadTicks;
+    private boolean enderTried, chestTried, walking, deadFlag;
     private final Set<BlockPos> skip = new HashSet<>();
     private final Set<Integer> tried = new HashSet<>();
     private final Set<Integer> ignoredItems = new HashSet<>();
@@ -82,12 +90,15 @@ public class Bot {
             warn("Kilof w slocie 1 ma <= 50 użyć!");
             return;
         }
-        if (cfg.pole1Pos() == null || cfg.pole2Pos() == null) {
-            warn("Ustaw pole komendami /pole-1 i /pole-2");
+        if ((cfg.pole1Pos() == null || cfg.pole2Pos() == null) && !cfg.autoDetect) {
+            warn("Ustaw pole komendami /pole-1 i /pole-2 (albo włącz auto-wykrywanie)");
             return;
         }
         p.getInventory().selectedSlot = 0;
         retries = 0;
+        failCount = 0;
+        nullTicks = 0;
+        deadFlag = false;
         enderTried = chestTried = false;
         repairTicks = 0;
         repairWait = 0;
@@ -96,7 +107,7 @@ public class Bot {
         target = null;
         skip.clear();
         info("Start");
-        if (inNether()) go(Stage.MINE); else go(Stage.HOME_SEND);
+        if (inNether()) { scanWait = 0; go(Stage.MINE); } else go(Stage.HOME_SEND);
     }
 
     public void stop(String why) {
@@ -112,21 +123,65 @@ public class Bot {
     public void info(String s) { msg = s; msgError = false; }
     public void warn(String s) { msg = s; msgError = true; }
 
+    /** Błąd niekrytyczny: nie wyłączaj bota, odczekaj chwilę i zacznij cykl od /home. */
+    private void fail(String why) {
+        release();
+        target = null;
+        retries = 0;
+        if (mc.player != null && mc.currentScreen instanceof GenericContainerScreen) mc.player.closeHandledScreen();
+        if (++failCount > MAX_FAILS) { stop("Za dużo błędów pod rząd: " + why); return; }
+        warn(why + " - ponawiam (" + failCount + "/" + MAX_FAILS + ")");
+        go(Stage.RECOVER);
+    }
+
     // ---------- main tick ----------
 
     public void tick() {
         if (stage == Stage.OFF) return;
         ClientPlayerEntity p = mc.player;
-        if (p == null || mc.world == null || mc.interactionManager == null) { stop("Rozłączono ze światem"); return; }
-        if (!p.isAlive()) { stop("Gracz nie żyje"); return; }
+        if (p == null || mc.world == null || mc.interactionManager == null) {
+            release();
+            if (++nullTicks > 20 * 30) stop("Rozłączono ze światem");
+            return;
+        }
+        nullTicks = 0;
         if (mc.currentScreen instanceof ObsBotScreen) { release(); return; }
-        if (p.getHealth() + p.getAbsorptionAmount() <= cfg.minHealth) { stop("Niskie HP - stop!"); return; }
+
+        // śmierć: odrodź się i zacznij od /home
+        if (mc.currentScreen instanceof DeathScreen || !p.isAlive()) {
+            deadFlag = true;
+            release();
+            if (deadTicks++ % 40 == 0) p.requestRespawn();
+            return;
+        }
+        if (deadFlag) {
+            deadFlag = false;
+            deadTicks = 0;
+            info("Odrodzono się - wracam /home");
+            go(Stage.RECOVER);
+            return;
+        }
+        // menu pauzy po utracie fokusu okna nie może zatrzymać bota
+        if (mc.currentScreen instanceof GameMenuScreen && !mc.isWindowFocused()) mc.setScreen(null);
+
+        // niskie HP: wracaj do domu / czekaj na regenerację zamiast się wyłączać
+        if (p.getHealth() + p.getAbsorptionAmount() <= cfg.minHealth) {
+            boolean homeStage = stage == Stage.HOME_SEND || stage == Stage.HOME_MENU || stage == Stage.HOME_WAIT
+                    || stage == Stage.HOME_DECIDE || stage == Stage.RECOVER;
+            if (!homeStage) {
+                if (inNether()) { goHome("Niskie HP - wracam /home"); return; }
+                info("Niskie HP - czekam na regenerację");
+                release();
+                return;
+            }
+        }
 
         ticks++;
         repairTicks++;
         walking = false;
 
         switch (stage) {
+            case RECOVER -> recover(p);
             case HOME_SEND -> homeSend(p);
             case HOME_MENU -> homeMenu(p);
             case HOME_WAIT -> homeWait(p);
@@ -137,7 +192,7 @@ public class Bot {
             case CHEST -> chestStage(p);
             case TO_PORTAL -> toPortal(p);
             case PORTAL_WAIT -> portalWait(p);
-            case NETHER_WAIT -> netherWait();
+            case NETHER_WAIT -> netherWait(p);
             case COLLECT -> collect(p);
             case MINE -> mine(p);
             default -> { }
@@ -154,6 +209,11 @@ public class Bot {
         chestTried = false;
         target = null;
         go(Stage.HOME_SEND);
+    }
+
+    private void recover(ClientPlayerEntity p) {
+        if (mc.currentScreen != null && !(mc.currentScreen instanceof DeathScreen)) p.closeHandledScreen();
+        if (ticks >= 100) goHome("Ponawiam cykl od /home");
     }
 
     // ---------- /home ----------
@@ -183,9 +243,9 @@ public class Bot {
                     return;
                 }
             }
-            if (sub > 40) stop("Nie znaleziono 'Domek #1' w menu /home");
+            if (sub > 40) fail("Nie znaleziono 'Domek #1' w menu /home");
         } else if (ticks > 80) {
-            if (++retries > 3) stop("Menu /home się nie otwiera");
+            if (++retries > 3) fail("Menu /home się nie otwiera");
             else go(Stage.HOME_SEND);
         }
     }
@@ -200,7 +260,7 @@ public class Bot {
     private void homeDecide(ClientPlayerEntity p) {
         if (repairWait > 0) { repairWait--; return; }
         if (inNether()) { // teleport nie zadziałał
-            if (++retries > 3) stop("/home nie przeniósł z Nethera");
+            if (++retries > 3) fail("/home nie przeniósł z Nethera");
             else go(Stage.HOME_SEND);
             return;
         }
@@ -230,8 +290,8 @@ public class Bot {
         if (pos == null) { stop("Nie ustawiono skrzyni"); return; }
         Vec3d c = Vec3d.ofCenter(pos);
         if (p.getEyePos().distanceTo(c) <= 3.8) { tried.clear(); go(next); lastClick = 0; return; }
-        if (ticks > 400) { stop("Nie mogę dojść do skrzyni"); return; }
-        walkTo(c);
+        if (ticks > 400) { fail("Nie mogę dojść do skrzyni"); return; }
+        if (!walkTo(c)) fail("Lawa/dziura przed botem");
     }
 
     /** true gdy kontener jest otwarty i zsynchronizowany */
@@ -243,7 +303,7 @@ public class Bot {
                 lookAt(c);
                 mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(c, Direction.UP, pos, false));
             }
-            if (ticks > 200) stop("Nie mogę otworzyć skrzyni");
+            if (ticks > 200) fail("Nie mogę otworzyć skrzyni");
             return false;
         }
         return ++sub > 8;
@@ -307,26 +367,31 @@ public class Bot {
         BlockPos portal = cfg.portalPos();
         if (portal == null || !mc.world.getBlockState(portal).isOf(Blocks.NETHER_PORTAL)) {
             portal = detectPortal();
-            if (portal == null) { stop("Nie wykryto portalu - podejdź i kliknij 'Wykryj portal'"); return; }
+            if (portal == null) { fail("Nie wykryto portalu w pobliżu domku"); return; }
         }
         if (inPortal(p)) { go(Stage.PORTAL_WAIT); return; }
-        if (ticks > 600) { stop("Nie mogę dojść do portalu"); return; }
-        walkTo(Vec3d.ofBottomCenter(portal));
+        if (ticks > 600) { fail("Nie mogę dojść do portalu"); return; }
+        if (!walkTo(Vec3d.ofBottomCenter(portal))) fail("Lawa/dziura przed botem");
     }
 
     private void portalWait(ClientPlayerEntity p) {
         if (inNether()) { go(Stage.NETHER_WAIT); return; }
         if (!inPortal(p)) { go(Stage.TO_PORTAL); return; }
-        if (ticks > 400) stop("Portal nie przeniósł do Nethera");
+        if (ticks > 400) fail("Portal nie przeniósł do Nethera");
     }
 
-    private void netherWait() {
+    /** Po przejściu portalem: poczekaj aż załadują się chunki i zacznij szukać obsydianu. */
+    private void netherWait(ClientPlayerEntity p) {
         if (!inNether()) { go(Stage.TO_PORTAL); return; }
-        if (ticks >= 40) {
+        boolean loaded = chunkLoaded(p.getBlockPos().getX() >> 4, p.getBlockPos().getZ() >> 4);
+        if ((ticks >= 40 && loaded) || ticks > 300) {
             cycles++;
+            failCount = 0;
             skip.clear();
             target = null;
+            scanWait = 0;
             mineTicks = walkTicks = 0;
+            info("W Netherze - szukam obsydianu");
             go(Stage.MINE);
         }
     }
@@ -376,13 +441,23 @@ public class Bot {
 
         if (target != null && !mc.world.getBlockState(target).isOf(Blocks.OBSIDIAN)) {
             mined++;
+            failCount = 0;
             target = null;
+            scanWait = 0;
         }
         if (target == null) {
+            if (scanWait > 0) { scanWait--; approachField(p); return; }
             target = pickTarget(p);
             mineTicks = walkTicks = 0;
             if (stage == Stage.OFF) return;
-            if (target == null) { finishTrip("Pole wykopane - wracam /home"); return; }
+            if (target == null) {
+                scanWait = 10;
+                if (ticks < 60) return;                              // chwila na załadowanie świata po portalu
+                if (!fieldLoaded() && ticks < 20 * 60) { approachField(p); return; } // pole jeszcze niezaładowane - idź w jego stronę
+                finishTrip("Pole wykopane - wracam /home");
+                return;
+            }
+            info("Cel: obsydian " + target.toShortString());
         }
 
         BlockHitResult hit = rayTo(p, target);
@@ -392,34 +467,86 @@ public class Bot {
             p.swingHand(Hand.MAIN_HAND);
             if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
         } else {
-            walkTo(Vec3d.ofCenter(target));
+            if (!walkTo(Vec3d.ofCenter(target))) { skip.add(target); target = null; return; } // lawa/dziura - pomiń ten blok
             if (++walkTicks > 20 * 15) { skip.add(target); target = null; }
         }
     }
 
+    /** Pole z /pole-1 i /pole-2 ma pierwszeństwo; gdy puste lub niezaładowane, szuka obsydianu wokół siebie. */
     private BlockPos pickTarget(ClientPlayerEntity p) {
         BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
-        int x1 = Math.min(a.getX(), b.getX()), x2 = Math.max(a.getX(), b.getX());
-        int y1 = Math.min(a.getY(), b.getY()), y2 = Math.max(a.getY(), b.getY());
-        int z1 = Math.min(a.getZ(), b.getZ()), z2 = Math.max(a.getZ(), b.getZ());
-        long vol = (long) (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1);
-        if (vol > 300_000) { stop("Pole za duże (>300 000 bloków)"); return null; }
-
         Vec3d eye = p.getEyePos();
         BlockPos bestVis = null, bestAny = null;
         double dv = Double.MAX_VALUE, da = Double.MAX_VALUE;
         BlockPos.Mutable m = new BlockPos.Mutable();
-        for (int x = x1; x <= x2; x++)
-            for (int y = y1; y <= y2; y++)
-                for (int z = z1; z <= z2; z++) {
-                    m.set(x, y, z);
+
+        if (a != null && b != null) {
+            int x1 = Math.min(a.getX(), b.getX()), x2 = Math.max(a.getX(), b.getX());
+            int y1 = Math.min(a.getY(), b.getY()), y2 = Math.max(a.getY(), b.getY());
+            int z1 = Math.min(a.getZ(), b.getZ()), z2 = Math.max(a.getZ(), b.getZ());
+            long vol = (long) (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1);
+            if (vol > 300_000) { stop("Pole za duże (>300 000 bloków)"); return null; }
+            for (int x = x1; x <= x2; x++)
+                for (int y = y1; y <= y2; y++)
+                    for (int z = z1; z <= z2; z++) {
+                        m.set(x, y, z);
+                        if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
+                        if (skip.contains(m) || isPortalFrame(m)) continue;
+                        double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
+                        if (d < da) { da = d; bestAny = m.toImmutable(); }
+                        if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
+                    }
+        }
+        BlockPos r = bestVis != null ? bestVis : bestAny;
+        if (r == null && cfg.autoDetect) r = autoTarget(p);
+        return r;
+    }
+
+    /** Samodzielne wykrywanie obsydianu w promieniu 16 bloków (z pominięciem ramek portali). */
+    private BlockPos autoTarget(ClientPlayerEntity p) {
+        BlockPos c = p.getBlockPos();
+        BlockPos best = null;
+        double bd = Double.MAX_VALUE;
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (int dx = -16; dx <= 16; dx++)
+            for (int dy = -8; dy <= 8; dy++)
+                for (int dz = -16; dz <= 16; dz++) {
+                    m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
                     if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                    if (skip.contains(m)) continue;
-                    double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
-                    if (d < da) { da = d; bestAny = m.toImmutable(); }
-                    if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
+                    if (skip.contains(m) || isPortalFrame(m)) continue;
+                    double d = m.getSquaredDistance(c);
+                    if (d < bd) { bd = d; best = m.toImmutable(); }
                 }
-        return bestVis != null ? bestVis : bestAny;
+        return best;
+    }
+
+    /** Obsydian przy bloku portalu to ramka - nie ruszamy, bo zepsujemy drogę powrotną. */
+    private boolean isPortalFrame(BlockPos pos) {
+        for (Direction d : Direction.values()) {
+            if (mc.world.getBlockState(pos.offset(d)).isOf(Blocks.NETHER_PORTAL)) return true;
+        }
+        return false;
+    }
+
+    private boolean chunkLoaded(int cx, int cz) {
+        return mc.world.getChunk(cx, cz, ChunkStatus.FULL, false) != null;
+    }
+
+    private boolean fieldLoaded() {
+        BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
+        if (a == null || b == null) return true;
+        for (int cx = Math.min(a.getX(), b.getX()) >> 4; cx <= Math.max(a.getX(), b.getX()) >> 4; cx++)
+            for (int cz = Math.min(a.getZ(), b.getZ()) >> 4; cz <= Math.max(a.getZ(), b.getZ()) >> 4; cz++)
+                if (!chunkLoaded(cx, cz)) return false;
+        return true;
+    }
+
+    /** Pole za daleko (niezaładowane) - idź w jego stronę, aż się pojawi. */
+    private void approachField(ClientPlayerEntity p) {
+        BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
+        if (a == null || b == null || fieldLoaded()) return;
+        Vec3d c = new Vec3d((a.getX() + b.getX()) / 2.0 + 0.5, p.getY(), (a.getZ() + b.getZ()) / 2.0 + 0.5);
+        if (Math.hypot(c.x - p.getX(), c.z - p.getZ()) > 3) walkTo(c);
     }
 
     // ---------- zbieranie obsydianu z podłogi ----------
@@ -449,7 +576,7 @@ public class Bot {
         }
         if (collectId != best.getId()) { collectId = best.getId(); collectTicks = 0; }
         if (++collectTicks > 20 * 6) { ignoredItems.add(best.getId()); collectId = -1; return; }
-        if (!walkTo(best.getPos(), false)) { ignoredItems.add(best.getId()); collectId = -1; }
+        if (!walkTo(best.getPos())) { ignoredItems.add(best.getId()); collectId = -1; }
     }
 
     private List<ItemEntity> nearbyObsidian(ClientPlayerEntity p) {
@@ -499,10 +626,8 @@ public class Bot {
         p.setPitch((float) -(MathHelper.atan2(dy, h) * 180.0 / Math.PI));
     }
 
-    private void walkTo(Vec3d t) { walkTo(t, true); }
-
-    /** false = niebezpieczeństwo (lawa/dziura); przy hardStop bot zatrzymuje się całkiem. */
-    private boolean walkTo(Vec3d t, boolean hardStop) {
+    /** Idzie w stronę punktu. Zwraca false, gdy przed botem jest lawa/dziura (wtedy nie idzie). */
+    private boolean walkTo(Vec3d t) {
         ClientPlayerEntity p = mc.player;
         double dx = t.x - p.getX(), dz = t.z - p.getZ();
         float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90f;
@@ -510,7 +635,7 @@ public class Bot {
         p.setPitch(10f);
         double r = Math.toRadians(yaw);
         if (cfg.lavaStop && danger(p, -Math.sin(r), Math.cos(r))) {
-            if (hardStop) stop("Lawa/dziura przed botem - stop!"); else release();
+            release();
             return false;
         }
         mc.options.forwardKey.setPressed(true);
