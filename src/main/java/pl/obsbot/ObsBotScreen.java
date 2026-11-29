@@ -55,7 +55,7 @@ public class ObsBotScreen extends Screen {
         ObsBotConfig cfg = ObsBotMod.cfg;
         Bot bot = ObsBotMod.bot;
 
-        int nRows = tab == 0 ? 6 : 2;
+        int nRows = tab == 0 ? 7 : 2;
         ph = 134 + nRows * 26 + 72;
         px = (width - W) / 2;
         py = Math.max(4, Math.min(24, (height - ph) / 2));
@@ -88,6 +88,7 @@ public class ObsBotScreen extends Screen {
         if (tab == 0) {
             addToggle("Podświetlanie", () -> cfg.highlight, () -> cfg.highlight = !cfg.highlight, ry); ry += 26;
             addToggle("Zbieranie obsydianu z podłogi", () -> cfg.collect, () -> cfg.collect = !cfg.collect, ry); ry += 26;
+            addToggle("Auto-wykrywanie obsydianu", () -> cfg.autoDetect, () -> cfg.autoDetect = !cfg.autoDetect, ry); ry += 26;
             addCycle("Odkładanie do skrzynki", () -> cfg.depositStacks + " stacków", () -> cfg.depositStacks = next(STACKS, cfg.depositStacks), ry); ry += 26;
             addCycle("Czekanie po /home", () -> cfg.homeWaitSec + " s", () -> cfg.homeWaitSec = next(WAIT, cfg.homeWaitSec), ry); ry += 26;
             addToggle("Naprawiaj kilof (/repair)", () -> cfg.repair, () -> cfg.repair = !cfg.repair, ry); ry += 26;
