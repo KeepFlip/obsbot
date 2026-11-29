@@ -15,6 +15,9 @@ public class ObsBotConfig {
     public int homeWaitSec = 4;
     public int minHealth = 6;
     public boolean lavaStop = true;
+    public boolean collect = true;
+    public boolean repair = false;
+    public int repairMin = 10;
 
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("obsbot.json");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
