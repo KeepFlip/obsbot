@@ -17,6 +17,7 @@ public class ObsBotConfig {
     public boolean lavaStop = true;
     public boolean collect = true;
     public boolean autoDetect = true;
+    public boolean protectFrame = false;
     public boolean repair = false;
     public int repairMin = 10;
 
