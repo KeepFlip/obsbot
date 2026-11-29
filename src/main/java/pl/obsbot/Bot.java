@@ -1,6 +1,8 @@
 package pl.obsbot;
 
 import net.minecraft.block.Blocks;
+import net.minecraft.block.BlockState;
+import net.minecraft.block.NetherPortalBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.DeathScreen;
 import net.minecraft.client.gui.screen.GameMenuScreen;
@@ -42,7 +44,7 @@ public class Bot {
         OFF("Wyłączony"), HOME_SEND("Wysyłam /home"), HOME_MENU("Menu /home"), HOME_WAIT("Czekam po /home"),
         HOME_DECIDE("Sprawdzam stan"), WALK_ENDER("Idę do enderchesta"), ENDER("Enderchest"),
         WALK_CHEST("Idę do skrzynki"), CHEST("Odkładam obsydian"), TO_PORTAL("Idę do portalu"),
-        PORTAL_WAIT("Czekam w portalu"), NETHER_WAIT("Nether - ładowanie"),
+        PORTAL_WAIT("Czekam w portalu"), NETHER_WAIT("Nether - ładowanie"), LEAVE_PORTAL("Wychodzę z portalu"),
         COLLECT("Zbieram obsydian z podłogi"), MINE("Kopię obsydian"), RECOVER("Ponawiam po błędzie");
 
         public final String label;
@@ -70,6 +72,8 @@ public class Bot {
     private final Set<Integer> ignoredItems = new HashSet<>();
     private int repairTicks, repairWait, collectId = -1, collectTicks;
     private boolean lowRepairTried;
+    private int leaveDx, leaveDz;
+    private double lastWalkDist = Double.MAX_VALUE;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
 
@@ -193,6 +197,7 @@ public class Bot {
             case TO_PORTAL -> toPortal(p);
             case PORTAL_WAIT -> portalWait(p);
             case NETHER_WAIT -> netherWait(p);
+            case LEAVE_PORTAL -> leavePortal(p);
             case COLLECT -> collect(p);
             case MINE -> mine(p);
             default -> { }
@@ -391,9 +396,46 @@ public class Bot {
             target = null;
             scanWait = 0;
             mineTicks = walkTicks = 0;
-            info("W Netherze - szukam obsydianu");
-            go(Stage.MINE);
+            info("W Netherze - wychodzę z portalu");
+            go(Stage.LEAVE_PORTAL);
         }
+    }
+
+    /** Po teleporcie stoimy w portalu: wyjdź z niego PROSTOPADLE do płaszczyzny portalu, w stronę pola. */
+    private void leavePortal(ClientPlayerEntity p) {
+        if (!inNether()) { go(Stage.TO_PORTAL); return; }
+        if (ticks == 1) {
+            BlockPos b = p.getBlockPos();
+            BlockState st = mc.world.getBlockState(b);
+            if (!st.isOf(Blocks.NETHER_PORTAL)) st = mc.world.getBlockState(b.up());
+            if (!st.isOf(Blocks.NETHER_PORTAL)) { info("Szukam obsydianu"); go(Stage.MINE); return; }
+            Direction.Axis axis = st.get(NetherPortalBlock.AXIS);
+            Vec3d goal = fieldCenter(p);
+            if (axis == Direction.Axis.X) { leaveDx = 0; leaveDz = goal.z >= p.getZ() ? 1 : -1; }
+            else { leaveDz = 0; leaveDx = goal.x >= p.getX() ? 1 : -1; }
+        }
+        if (ticks > 5 && !nearPortal(p, 2)) { info("Szukam obsydianu"); go(Stage.MINE); return; }
+        if (ticks > 120) { go(Stage.MINE); return; }
+        if (ticks == 50) { leaveDx = -leaveDx; leaveDz = -leaveDz; } // zablokowane z jednej strony - spróbuj z drugiej
+        walkTo(new Vec3d(p.getX() + leaveDx * 5, p.getY(), p.getZ() + leaveDz * 5));
+    }
+
+    private boolean nearPortal(ClientPlayerEntity p, int r) {
+        BlockPos c = p.getBlockPos();
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (int dx = -r; dx <= r; dx++)
+            for (int dz = -r; dz <= r; dz++)
+                for (int dy = -1; dy <= 2; dy++) {
+                    m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
+                    if (mc.world.getBlockState(m).isOf(Blocks.NETHER_PORTAL)) return true;
+                }
+        return false;
+    }
+
+    private Vec3d fieldCenter(ClientPlayerEntity p) {
+        BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
+        if (a == null || b == null) return p.getPos().add(1, 0, 0);
+        return new Vec3d((a.getX() + b.getX()) / 2.0 + 0.5, p.getY(), (a.getZ() + b.getZ()) / 2.0 + 0.5);
     }
 
     /** Szuka najbliższego bloku portalu wokół gracza i zapisuje go. */
@@ -449,6 +491,7 @@ public class Bot {
             if (scanWait > 0) { scanWait--; approachField(p); return; }
             target = pickTarget(p);
             mineTicks = walkTicks = 0;
+            lastWalkDist = Double.MAX_VALUE;
             if (stage == Stage.OFF) return;
             if (target == null) {
                 scanWait = 10;
@@ -468,7 +511,12 @@ public class Bot {
             if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
         } else {
             if (!walkTo(Vec3d.ofCenter(target))) { skip.add(target); target = null; return; } // lawa/dziura - pomiń ten blok
-            if (++walkTicks > 20 * 15) { skip.add(target); target = null; }
+            walkTicks++;
+            if (walkTicks % 40 == 0) { // brak postępu przez 2 s (np. przeszkoda/ramka) - pomiń blok zamiast podskakiwać
+                double d = Math.hypot(target.getX() + 0.5 - p.getX(), target.getZ() + 0.5 - p.getZ());
+                if (lastWalkDist - d < 0.5) { skip.add(target); target = null; info("Nie mogę dojść do bloku - pomijam"); return; }
+                lastWalkDist = d;
+            }
         }
     }
 
@@ -491,7 +539,7 @@ public class Bot {
                     for (int z = z1; z <= z2; z++) {
                         m.set(x, y, z);
                         if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                        if (skip.contains(m) || isPortalFrame(m)) continue;
+                        if (skip.contains(m) || isPortalFrame(m) || !exposed(m)) continue;
                         double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
                         if (d < da) { da = d; bestAny = m.toImmutable(); }
                         if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
@@ -513,17 +561,30 @@ public class Bot {
                 for (int dz = -16; dz <= 16; dz++) {
                     m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
                     if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                    if (skip.contains(m) || isPortalFrame(m)) continue;
+                    if (skip.contains(m) || isPortalFrame(m) || !exposed(m)) continue;
                     double d = m.getSquaredDistance(c);
                     if (d < bd) { bd = d; best = m.toImmutable(); }
                 }
         return best;
     }
 
-    /** Obsydian przy bloku portalu to ramka - nie ruszamy, bo zepsujemy drogę powrotną. */
+    /** Ramka portalu (łącznie z rogami, które dotykają portalu tylko po przekątnej) - nie ruszamy, to droga powrotna. */
     private boolean isPortalFrame(BlockPos pos) {
+        BlockPos.Mutable n = new BlockPos.Mutable();
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dz = -1; dz <= 1; dz++) {
+                    n.set(pos.getX() + dx, pos.getY() + dy, pos.getZ() + dz);
+                    if (mc.world.getBlockState(n).isOf(Blocks.NETHER_PORTAL)) return true;
+                }
+        return false;
+    }
+
+    /** Blok ma przynajmniej jedną odkrytą ścianę (inaczej nie da się go wykopać samym kilofem w obsydian). */
+    private boolean exposed(BlockPos pos) {
         for (Direction d : Direction.values()) {
-            if (mc.world.getBlockState(pos.offset(d)).isOf(Blocks.NETHER_PORTAL)) return true;
+            BlockPos n = pos.offset(d);
+            if (mc.world.getBlockState(n).getCollisionShape(mc.world, n).isEmpty()) return true;
         }
         return false;
     }
