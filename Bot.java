@@ -1,0 +1,481 @@
+package pl.obsbot;
+
+import net.minecraft.block.Blocks;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.registry.tag.FluidTags;
+import net.minecraft.screen.GenericContainerScreenHandler;
+import net.minecraft.screen.slot.Slot;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+import net.minecraft.util.Formatting;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
+import net.minecraft.world.World;
+
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/**
+ * Cykl: /home (Domek #1) -> [enderchest: kilof] -> [skrzynka: obsydian] -> portal -> nether -> kopanie pola -> /home -> ...
+ */
+public class Bot {
+    public enum Stage {
+        OFF("Wyłączony"), HOME_SEND("Wysyłam /home"), HOME_MENU("Menu /home"), HOME_WAIT("Czekam po /home"),
+        HOME_DECIDE("Sprawdzam stan"), WALK_ENDER("Idę do enderchesta"), ENDER("Enderchest"),
+        WALK_CHEST("Idę do skrzynki"), CHEST("Odkładam obsydian"), TO_PORTAL("Idę do portalu"),
+        PORTAL_WAIT("Czekam w portalu"), NETHER_WAIT("Nether - ładowanie"), MINE("Kopię obsydian");
+
+        public final String label;
+        Stage(String l) { label = l; }
+    }
+
+    private static final Pattern HOME_NAME = Pattern.compile("Domek #1(?!\\d)");
+    private static final double REACH = 4.4;
+
+    private final ObsBotConfig cfg;
+    private final MinecraftClient mc = MinecraftClient.getInstance();
+
+    public Stage stage = Stage.OFF;
+    public String msg = "";
+    public boolean msgError;
+    public int mined, cycles;
+    public BlockPos target;
+
+    private int ticks, sub, retries, mineTicks, walkTicks, lastClick;
+    private boolean enderTried, chestTried, walking;
+    private final Set<BlockPos> skip = new HashSet<>();
+    private final Set<Integer> tried = new HashSet<>();
+
+    public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
+
+    public boolean isActive() { return stage != Stage.OFF; }
+
+    public void resetStats() { mined = 0; cycles = 0; }
+
+    // ---------- start / stop ----------
+
+    public void start() {
+        ClientPlayerEntity p = mc.player;
+        if (p == null || mc.world == null) return;
+        if (!goodPick(p.getInventory().getStack(0))) {
+            warn("Włóż diamentowy lub netherytowy kilof do slotu 1!");
+            return;
+        }
+        if (!pickOk(p.getInventory().getStack(0))) {
+            warn("Kilof w slocie 1 ma <= 50 użyć!");
+            return;
+        }
+        if (cfg.pole1Pos() == null || cfg.pole2Pos() == null) {
+            warn("Ustaw pole komendami /pole-1 i /pole-2");
+            return;
+        }
+        p.getInventory().selectedSlot = 0;
+        retries = 0;
+        enderTried = chestTried = false;
+        target = null;
+        skip.clear();
+        info("Start");
+        if (inNether()) go(Stage.MINE); else go(Stage.HOME_SEND);
+    }
+
+    public void stop(String why) {
+        stage = Stage.OFF;
+        target = null;
+        release();
+        warn(why);
+        if (mc.player != null) {
+            mc.player.sendMessage(Text.literal("[ObsBot] " + why).formatted(Formatting.RED), false);
+        }
+    }
+
+    public void info(String s) { msg = s; msgError = false; }
+    public void warn(String s) { msg = s; msgError = true; }
+
+    // ---------- main tick ----------
+
+    public void tick() {
+        if (stage == Stage.OFF) return;
+        ClientPlayerEntity p = mc.player;
+        if (p == null || mc.world == null || mc.interactionManager == null) { stop("Rozłączono ze światem"); return; }
+        if (!p.isAlive()) { stop("Gracz nie żyje"); return; }
+        if (mc.currentScreen instanceof ObsBotScreen) { release(); return; }
+        if (p.getHealth() + p.getAbsorptionAmount() <= cfg.minHealth) { stop("Niskie HP - stop!"); return; }
+
+        ticks++;
+        walking = false;
+
+        switch (stage) {
+            case HOME_SEND -> homeSend(p);
+            case HOME_MENU -> homeMenu(p);
+            case HOME_WAIT -> homeWait(p);
+            case HOME_DECIDE -> homeDecide(p);
+            case WALK_ENDER -> walkToBlock(cfg.enderPos(), Stage.ENDER);
+            case WALK_CHEST -> walkToBlock(cfg.chestPos(), Stage.CHEST);
+            case ENDER -> enderStage(p);
+            case CHEST -> chestStage(p);
+            case TO_PORTAL -> toPortal(p);
+            case PORTAL_WAIT -> portalWait(p);
+            case NETHER_WAIT -> netherWait();
+            case MINE -> mine(p);
+            default -> { }
+        }
+        if (!walking) release();
+    }
+
+    private void go(Stage s) { stage = s; ticks = 0; sub = 0; }
+
+    private void goHome(String why) {
+        info(why);
+        enderTried = false;
+        chestTried = false;
+        target = null;
+        go(Stage.HOME_SEND);
+    }
+
+    // ---------- /home ----------
+
+    private void homeSend(ClientPlayerEntity p) {
+        if (ticks == 1 && mc.currentScreen != null) p.closeHandledScreen();
+        if (ticks >= 4) {
+            p.networkHandler.sendChatCommand("home");
+            go(Stage.HOME_MENU);
+        }
+    }
+
+    private void homeMenu(ClientPlayerEntity p) {
+        if (mc.currentScreen instanceof GenericContainerScreen gcs) {
+            if (++sub < 6) return; // poczekaj aż itemy się załadują
+            GenericContainerScreenHandler h = gcs.getScreenHandler();
+            int size = h.getRows() * 9;
+            for (Slot s : h.slots) {
+                if (s.id >= size) break;
+                ItemStack st = s.getStack();
+                if (st.isEmpty()) continue;
+                if (HOME_NAME.matcher(st.getName().getString()).find()) {
+                    mc.interactionManager.clickSlot(h.syncId, s.id, 0, SlotActionType.PICKUP, p); // LPM = teleport
+                    retries = 0;
+                    info("Teleport do Domek #1");
+                    go(Stage.HOME_WAIT);
+                    return;
+                }
+            }
+            if (sub > 40) stop("Nie znaleziono 'Domek #1' w menu /home");
+        } else if (ticks > 80) {
+            if (++retries > 3) stop("Menu /home się nie otwiera");
+            else go(Stage.HOME_SEND);
+        }
+    }
+
+    private void homeWait(ClientPlayerEntity p) {
+        if (ticks >= Math.max(1, cfg.homeWaitSec) * 20) {
+            if (mc.currentScreen != null) p.closeHandledScreen();
+            go(Stage.HOME_DECIDE);
+        }
+    }
+
+    private void homeDecide(ClientPlayerEntity p) {
+        if (inNether()) { // teleport nie zadziałał
+            if (++retries > 3) stop("/home nie przeniósł z Nethera");
+            else go(Stage.HOME_SEND);
+            return;
+        }
+        retries = 0;
+        if (!pickOk(p.getInventory().getStack(0))) {
+            if (cfg.enderPos() == null) { stop("Kilof <= 50 użyć - ustaw enderchest (/enderchest)"); return; }
+            if (enderTried) { stop("Brak kilofa z >50 użyciami (enderchest)"); return; }
+            enderTried = true;
+            go(Stage.WALK_ENDER);
+            return;
+        }
+        if (needDeposit(p) && !chestTried) {
+            if (cfg.chestPos() == null) { stop("Ustaw skrzynkę komendą /skrzynka-na-obs"); return; }
+            chestTried = true;
+            go(Stage.WALK_CHEST);
+            return;
+        }
+        go(Stage.TO_PORTAL);
+    }
+
+    // ---------- skrzynki ----------
+
+    private void walkToBlock(BlockPos pos, Stage next) {
+        ClientPlayerEntity p = mc.player;
+        if (pos == null) { stop("Nie ustawiono skrzyni"); return; }
+        Vec3d c = Vec3d.ofCenter(pos);
+        if (p.getEyePos().distanceTo(c) <= 3.8) { tried.clear(); go(next); lastClick = 0; return; }
+        if (ticks > 400) { stop("Nie mogę dojść do skrzyni"); return; }
+        walkTo(c);
+    }
+
+    /** true gdy kontener jest otwarty i zsynchronizowany */
+    private boolean containerReady(BlockPos pos) {
+        ClientPlayerEntity p = mc.player;
+        if (!(mc.currentScreen instanceof GenericContainerScreen)) {
+            if (ticks == 1 || ticks % 40 == 0) {
+                Vec3d c = Vec3d.ofCenter(pos);
+                lookAt(c);
+                mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(c, Direction.UP, pos, false));
+            }
+            if (ticks > 200) stop("Nie mogę otworzyć skrzyni");
+            return false;
+        }
+        return ++sub > 8;
+    }
+
+    private void enderStage(ClientPlayerEntity p) {
+        BlockPos pos = cfg.enderPos();
+        if (pos == null) { stop("Nie ustawiono enderchesta"); return; }
+        if (!containerReady(pos)) return;
+        GenericContainerScreenHandler h = ((GenericContainerScreen) mc.currentScreen).getScreenHandler();
+        if (sub == 9) {
+            int chestSize = h.getRows() * 9;
+            int hotbar0 = h.slots.size() - 9; // slot 1 paska
+            int repl = -1;
+            for (int i = 0; i < chestSize; i++) {
+                if (pickOk(h.slots.get(i).getStack())) { repl = i; break; }
+            }
+            if (repl >= 0) {
+                // SWAP z hotbarem 0: stary kilof ląduje w tym slocie enderchesta, nowy w slocie 1
+                mc.interactionManager.clickSlot(h.syncId, repl, 0, SlotActionType.SWAP, p);
+                info("Wymieniono kilof z enderchesta");
+            } else if (!h.slots.get(hotbar0).getStack().isEmpty()) {
+                // shift-klik = pierwszy wolny slot enderchesta
+                mc.interactionManager.clickSlot(h.syncId, hotbar0, 0, SlotActionType.QUICK_MOVE, p);
+                info("Kilof odłożony do enderchesta");
+            }
+        } else if (sub > 20) {
+            p.closeHandledScreen();
+            go(Stage.HOME_DECIDE);
+        }
+    }
+
+    private void chestStage(ClientPlayerEntity p) {
+        BlockPos pos = cfg.chestPos();
+        if (pos == null) { stop("Nie ustawiono skrzynki"); return; }
+        if (!containerReady(pos)) return;
+        GenericContainerScreenHandler h = ((GenericContainerScreen) mc.currentScreen).getScreenHandler();
+        int chestSize = h.getRows() * 9;
+        Slot next = null;
+        for (Slot s : h.slots) {
+            if (s.id < chestSize) continue;
+            if (s.getStack().isOf(Items.OBSIDIAN) && !tried.contains(s.id)) { next = s; break; }
+        }
+        if (next != null) {
+            if (sub % 2 == 1) {
+                mc.interactionManager.clickSlot(h.syncId, next.id, 0, SlotActionType.QUICK_MOVE, p);
+                tried.add(next.id);
+                lastClick = sub;
+            }
+        } else if (sub - lastClick > 8) {
+            p.closeHandledScreen();
+            if (needDeposit(p)) stop("Skrzynka na obsydian jest pełna");
+            else go(Stage.HOME_DECIDE);
+        }
+    }
+
+    // ---------- portal ----------
+
+    private void toPortal(ClientPlayerEntity p) {
+        if (inNether()) { go(Stage.NETHER_WAIT); return; }
+        BlockPos portal = cfg.portalPos();
+        if (portal == null || !mc.world.getBlockState(portal).isOf(Blocks.NETHER_PORTAL)) {
+            portal = detectPortal();
+            if (portal == null) { stop("Nie wykryto portalu - podejdź i kliknij 'Wykryj portal'"); return; }
+        }
+        if (inPortal(p)) { go(Stage.PORTAL_WAIT); return; }
+        if (ticks > 600) { stop("Nie mogę dojść do portalu"); return; }
+        walkTo(Vec3d.ofBottomCenter(portal));
+    }
+
+    private void portalWait(ClientPlayerEntity p) {
+        if (inNether()) { go(Stage.NETHER_WAIT); return; }
+        if (!inPortal(p)) { go(Stage.TO_PORTAL); return; }
+        if (ticks > 400) stop("Portal nie przeniósł do Nethera");
+    }
+
+    private void netherWait() {
+        if (!inNether()) { go(Stage.TO_PORTAL); return; }
+        if (ticks >= 40) {
+            cycles++;
+            skip.clear();
+            target = null;
+            mineTicks = walkTicks = 0;
+            go(Stage.MINE);
+        }
+    }
+
+    /** Szuka najbliższego bloku portalu wokół gracza i zapisuje go. */
+    public BlockPos detectPortal() {
+        ClientPlayerEntity p = mc.player;
+        if (p == null || mc.world == null) return null;
+        BlockPos c = p.getBlockPos();
+        BlockPos best = null;
+        double bd = Double.MAX_VALUE;
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (int dx = -24; dx <= 24; dx++)
+            for (int dy = -10; dy <= 10; dy++)
+                for (int dz = -24; dz <= 24; dz++) {
+                    m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
+                    if (!mc.world.getBlockState(m).isOf(Blocks.NETHER_PORTAL)) continue;
+                    double d = m.getSquaredDistance(c);
+                    if (d < bd) { bd = d; best = m.toImmutable(); }
+                }
+        if (best != null) {
+            cfg.portal = ObsBotConfig.arr(best);
+            cfg.save();
+        }
+        return best;
+    }
+
+    // ---------- kopanie ----------
+
+    private void mine(ClientPlayerEntity p) {
+        if (!inNether()) {
+            if (ticks > 200) goHome("Nie jestem w Netherze - wracam");
+            return;
+        }
+        if (!pickOk(p.getInventory().getStack(0))) { goHome("Kilof <= 50 użyć - odkładam"); return; }
+        if (needDeposit(p)) { goHome("Ekwipunek pełny - odkładam obsydian"); return; }
+        if (emptySlots(p) == 0) { stop("Pełny ekwipunek (bez obsydianu)"); return; }
+        p.getInventory().selectedSlot = 0;
+
+        if (target != null && !mc.world.getBlockState(target).isOf(Blocks.OBSIDIAN)) {
+            mined++;
+            target = null;
+        }
+        if (target == null) {
+            target = pickTarget(p);
+            mineTicks = walkTicks = 0;
+            if (stage == Stage.OFF) return;
+            if (target == null) { goHome("Pole wykopane - wracam /home"); return; }
+        }
+
+        BlockHitResult hit = rayTo(p, target);
+        if (hit != null && p.getEyePos().distanceTo(hit.getPos()) <= REACH) {
+            lookAt(hit.getPos());
+            mc.interactionManager.updateBlockBreakingProgress(target, hit.getSide());
+            p.swingHand(Hand.MAIN_HAND);
+            if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
+        } else {
+            walkTo(Vec3d.ofCenter(target));
+            if (++walkTicks > 20 * 15) { skip.add(target); target = null; }
+        }
+    }
+
+    private BlockPos pickTarget(ClientPlayerEntity p) {
+        BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
+        int x1 = Math.min(a.getX(), b.getX()), x2 = Math.max(a.getX(), b.getX());
+        int y1 = Math.min(a.getY(), b.getY()), y2 = Math.max(a.getY(), b.getY());
+        int z1 = Math.min(a.getZ(), b.getZ()), z2 = Math.max(a.getZ(), b.getZ());
+        long vol = (long) (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1);
+        if (vol > 300_000) { stop("Pole za duże (>300 000 bloków)"); return null; }
+
+        Vec3d eye = p.getEyePos();
+        BlockPos bestVis = null, bestAny = null;
+        double dv = Double.MAX_VALUE, da = Double.MAX_VALUE;
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        for (int x = x1; x <= x2; x++)
+            for (int y = y1; y <= y2; y++)
+                for (int z = z1; z <= z2; z++) {
+                    m.set(x, y, z);
+                    if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
+                    if (skip.contains(m)) continue;
+                    double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
+                    if (d < da) { da = d; bestAny = m.toImmutable(); }
+                    if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
+                }
+        return bestVis != null ? bestVis : bestAny;
+    }
+
+    // ---------- pomocnicze ----------
+
+    private BlockHitResult rayTo(ClientPlayerEntity p, BlockPos t) {
+        BlockHitResult r = mc.world.raycast(new RaycastContext(p.getEyePos(), Vec3d.ofCenter(t),
+                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+        if (r.getType() == HitResult.Type.BLOCK && r.getBlockPos().equals(t)) return r;
+        return null;
+    }
+
+    private void lookAt(Vec3d t) {
+        ClientPlayerEntity p = mc.player;
+        Vec3d e = p.getEyePos();
+        double dx = t.x - e.x, dy = t.y - e.y, dz = t.z - e.z;
+        double h = Math.sqrt(dx * dx + dz * dz);
+        p.setYaw((float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90f);
+        p.setPitch((float) -(MathHelper.atan2(dy, h) * 180.0 / Math.PI));
+    }
+
+    private void walkTo(Vec3d t) {
+        ClientPlayerEntity p = mc.player;
+        double dx = t.x - p.getX(), dz = t.z - p.getZ();
+        float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90f;
+        p.setYaw(yaw);
+        p.setPitch(10f);
+        double r = Math.toRadians(yaw);
+        if (cfg.lavaStop && danger(p, -Math.sin(r), Math.cos(r))) {
+            stop("Lawa/dziura przed botem - stop!");
+            return;
+        }
+        mc.options.forwardKey.setPressed(true);
+        mc.options.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
+        walking = true;
+    }
+
+    private boolean danger(ClientPlayerEntity p, double dx, double dz) {
+        BlockPos a = BlockPos.ofFloored(p.getX() + dx * 1.2, p.getY(), p.getZ() + dz * 1.2);
+        for (int dy = -1; dy <= 1; dy++) {
+            if (mc.world.getBlockState(a.up(dy)).getFluidState().isIn(FluidTags.LAVA)) return true;
+        }
+        return mc.world.getBlockState(a.down()).isAir()
+                && mc.world.getBlockState(a.down(2)).isAir()
+                && mc.world.getBlockState(a.down(3)).isAir();
+    }
+
+    private void release() {
+        mc.options.forwardKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
+    }
+
+    private boolean inNether() { return mc.world != null && mc.world.getRegistryKey() == World.NETHER; }
+
+    private boolean inPortal(ClientPlayerEntity p) {
+        BlockPos b = p.getBlockPos();
+        return mc.world.getBlockState(b).isOf(Blocks.NETHER_PORTAL) || mc.world.getBlockState(b.up()).isOf(Blocks.NETHER_PORTAL);
+    }
+
+    private static boolean goodPick(ItemStack s) {
+        return !s.isEmpty() && (s.isOf(Items.DIAMOND_PICKAXE) || s.isOf(Items.NETHERITE_PICKAXE));
+    }
+
+    private static boolean pickOk(ItemStack s) {
+        return goodPick(s) && (s.getMaxDamage() - s.getDamage()) > 50;
+    }
+
+    private int obsStacks(ClientPlayerEntity p) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (p.getInventory().getStack(i).isOf(Items.OBSIDIAN)) n++;
+        return n;
+    }
+
+    private int emptySlots(ClientPlayerEntity p) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) if (p.getInventory().getStack(i).isEmpty()) n++;
+        return n;
+    }
+
+    private boolean needDeposit(ClientPlayerEntity p) {
+        int o = obsStacks(p);
+        return o >= cfg.depositStacks || (o > 0 && emptySlots(p) == 0);
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "obsbot",
+  "version": "1.0.0",
+  "name": "ObsBot",
+  "description": "Automatyczne kopanie obsydianu w Netherze.",
+  "environment": "client",
+  "entrypoints": { "client": ["pl.obsbot.ObsBotMod"] },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
