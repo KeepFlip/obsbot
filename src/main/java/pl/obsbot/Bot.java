@@ -487,6 +487,7 @@ public class Bot {
             p.swingHand(Hand.MAIN_HAND);
             if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
         } else {
+            info("Idę do " + target.toShortString() + " (odl. " + Math.round(p.getEyePos().distanceTo(Vec3d.ofCenter(target))) + ")");
             if (!walkTo(Vec3d.ofCenter(target))) { skip.add(target); target = null; return; } // lawa/dziura - pomiń ten blok
             if (++walkTicks > 20 * 8) { skip.add(target); target = null; }
         }
@@ -718,7 +719,7 @@ public class Bot {
 
     private BlockHitResult rayTo(ClientPlayerEntity p, BlockPos t) {
         BlockHitResult r = mc.world.raycast(new RaycastContext(p.getEyePos(), Vec3d.ofCenter(t),
-                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
         if (r.getType() == HitResult.Type.BLOCK && r.getBlockPos().equals(t)) return r;
         return null;
     }
@@ -726,7 +727,7 @@ public class Bot {
     /** Pierwszy blok obsydianu na linii do celu (w zasięgu, nie ramka, nie pod stopami) albo null. */
     private BlockPos blocker(ClientPlayerEntity p, BlockPos t) {
         BlockHitResult r = mc.world.raycast(new RaycastContext(p.getEyePos(), Vec3d.ofCenter(t),
-                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
         if (r.getType() != HitResult.Type.BLOCK) return null;
         BlockPos b = r.getBlockPos();
         if (b.equals(t) || !mc.world.getBlockState(b).isOf(Blocks.OBSIDIAN)) return null;
