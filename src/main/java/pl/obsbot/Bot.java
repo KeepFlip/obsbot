@@ -29,7 +29,11 @@ import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkStatus;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -78,6 +82,9 @@ public class Bot {
     private record PBlock(BlockPos pos, Direction.Axis axis) {}
     private final List<PBlock> portalBlocks = new ArrayList<>();
     private int obsSeen, frameSeen, underSeen, portalOutTicks;
+    private final List<BlockPos> path = new ArrayList<>();
+    private int pathIdx, pathAge;
+    private BlockPos pathFor;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
 
@@ -115,6 +122,7 @@ public class Bot {
         target = null;
         skip.clear();
         autoBaseY = null;
+        pathFor = null;
         info("Start");
         if (inNether()) { scanWait = 0; refreshPortalBlocks(); portalOutTicks = 0; go(Stage.MINE); } else go(Stage.HOME_SEND);
     }
@@ -488,9 +496,112 @@ public class Bot {
             if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
         } else {
             info("Idę do " + target.toShortString() + " (odl. " + Math.round(p.getEyePos().distanceTo(Vec3d.ofCenter(target))) + ")");
-            if (!walkTo(Vec3d.ofCenter(target))) { skip.add(target); target = null; return; } // lawa/dziura - pomiń ten blok
-            if (++walkTicks > 20 * 8) { skip.add(target); target = null; }
+            if (!followPath(p, target)) { skip.add(target); target = null; pathFor = null; return; } // brak drogi / lawa - pomiń ten blok
+            if (++walkTicks > 20 * 25) { skip.add(target); target = null; pathFor = null; }
         }
+    }
+
+    // ---------- wyszukiwanie ścieżki (A*) ----------
+
+    private boolean freeCell(BlockPos pos) {
+        var st = mc.world.getBlockState(pos);
+        if (!st.getCollisionShape(mc.world, pos).isEmpty()) return false;
+        if (st.isOf(Blocks.NETHER_PORTAL) || st.isOf(Blocks.FIRE) || st.isOf(Blocks.SOUL_FIRE)) return false;
+        return !st.getFluidState().isIn(FluidTags.LAVA);
+    }
+
+    private boolean standable(BlockPos c) {
+        BlockPos d = c.down();
+        if (mc.world.getBlockState(d).getCollisionShape(mc.world, d).isEmpty()) return false;
+        if (mc.world.getBlockState(d).isOf(Blocks.MAGMA_BLOCK)) return false;
+        return freeCell(c) && freeCell(c.up());
+    }
+
+    /** Czy ze stanowiska c da się wykopać blok t (zasięg + brak przeszkody innej niż mineralny obsydian). */
+    private boolean goalOk(ClientPlayerEntity p, BlockPos c, BlockPos t) {
+        if (t.getX() == c.getX() && t.getZ() == c.getZ() && t.getY() == c.getY() - 1) return false; // pod stopami
+        Vec3d eye = new Vec3d(c.getX() + 0.5, c.getY() + 1.62, c.getZ() + 0.5);
+        Vec3d tc = Vec3d.ofCenter(t);
+        if (eye.distanceTo(tc) > 3.9) return false;
+        BlockHitResult r = mc.world.raycast(new RaycastContext(eye, tc,
+                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+        if (r.getType() != HitResult.Type.BLOCK) return false;
+        BlockPos b = r.getBlockPos();
+        return b.equals(t) || (mc.world.getBlockState(b).isOf(Blocks.OBSIDIAN) && !skip.contains(b) && !isPortalFrame(b));
+    }
+
+    private record PNode(BlockPos pos, double f) {}
+
+    /** A* po blokach, na których można stanąć (chodzenie, wskakiwanie o 1, schodzenie o max 2). Zwraca stanowiska bez startu. */
+    private List<BlockPos> findPath(ClientPlayerEntity p, BlockPos t) {
+        BlockPos start = p.getBlockPos();
+        Vec3d tc = Vec3d.ofCenter(t);
+        Direction[] hd = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+        int[] dys = {0, 1, -1, -2};
+        PriorityQueue<PNode> open = new PriorityQueue<>((x, y) -> Double.compare(x.f(), y.f()));
+        Map<Long, Double> g = new HashMap<>();
+        Map<Long, BlockPos> parent = new HashMap<>();
+        Set<Long> closed = new HashSet<>();
+        g.put(start.asLong(), 0.0);
+        open.add(new PNode(start, 0));
+        int expansions = 0;
+        while (!open.isEmpty() && expansions++ < 5000) {
+            BlockPos cur = open.poll().pos();
+            if (!closed.add(cur.asLong())) continue;
+            if (!cur.equals(start) && goalOk(p, cur, t)) {
+                List<BlockPos> out = new ArrayList<>();
+                BlockPos n = cur;
+                while (n != null && !n.equals(start)) { out.add(n); n = parent.get(n.asLong()); }
+                Collections.reverse(out);
+                return out;
+            }
+            double gc = g.get(cur.asLong());
+            for (Direction d : hd) {
+                BlockPos n = cur.offset(d);
+                for (int dy : dys) {
+                    BlockPos c = n.up(dy);
+                    if (Math.abs(c.getX() - start.getX()) > 48 || Math.abs(c.getZ() - start.getZ()) > 48) break;
+                    if (!standable(c)) continue;
+                    if (dy == 1 && !(freeCell(cur.up(2)))) continue;
+                    if (dy < 0 && !(freeCell(n) && freeCell(n.up()))) continue;
+                    double ng = gc + 1 + (dy != 0 ? 0.5 : 0);
+                    Double old = g.get(c.asLong());
+                    if (old != null && old <= ng) break;
+                    g.put(c.asLong(), ng);
+                    parent.put(c.asLong(), cur);
+                    double h = Math.max(0, Vec3d.ofBottomCenter(c).distanceTo(tc) - 4.0);
+                    open.add(new PNode(c, ng + h));
+                    break;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Idzie do stanowiska, z którego da się kopać cel. false = nie ma bezpiecznej drogi. */
+    private boolean followPath(ClientPlayerEntity p, BlockPos t) {
+        if (pathFor == null || !pathFor.equals(t) || ++pathAge > 40) {
+            pathAge = 0;
+            List<BlockPos> np = findPath(p, t);
+            if (np == null) {
+                pathFor = null;
+                // cel daleko (np. pole niezaładowane / inny koniec mapy) - idź prosto w jego stronę
+                double dx = t.getX() + 0.5 - p.getX(), dz = t.getZ() + 0.5 - p.getZ();
+                if (Math.hypot(dx, dz) > 40) return walkTo(Vec3d.ofCenter(t));
+                return false;
+            }
+            pathFor = t;
+            path.clear();
+            path.addAll(np);
+            pathIdx = 0;
+        }
+        while (pathIdx < path.size()) {
+            BlockPos n = path.get(pathIdx);
+            double dx = p.getX() - (n.getX() + 0.5), dz = p.getZ() - (n.getZ() + 0.5);
+            if (Math.abs(p.getY() - n.getY()) < 1.2 && dx * dx + dz * dz < 0.12) pathIdx++; else break;
+        }
+        if (pathIdx >= path.size()) return true; // na miejscu - kopanie przejmie w następnym ticku
+        return walkTo(Vec3d.ofBottomCenter(path.get(pathIdx)));
     }
 
     /** Pole z /pole-1 i /pole-2 ma pierwszeństwo; gdy puste lub niezaładowane, szuka obsydianu wokół siebie. */
