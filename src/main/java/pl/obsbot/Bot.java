@@ -33,6 +33,8 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
+ * Kolejność kopania w polu: najpierw 2. warstwa od dołu (Y+1), potem wyżej, najniższa warstwa na końcu;
+ * bot nigdy nie kopie bloku pod własnymi stopami.
  * Cykl: /home (Domek #1) -> [enderchest: kilof] -> [skrzynka: obsydian] -> portal -> nether -> kopanie -> zbieranie -> /home -> ...
  * Błędy nie wyłączają bota: robi ponowienie cyklu (max 8 błędów pod rząd). Zatrzymuje się tylko przy twardych problemach
  * (brak kilofa, pełna skrzynka, rozłączenie, ręczny stop).
@@ -445,6 +447,7 @@ public class Bot {
             target = null;
             scanWait = 0;
         }
+        if (target != null && underFeet(p, target)) { skip.add(target); target = null; } // stanął na celu - nie kop pod sobą
         if (target == null) {
             if (scanWait > 0) { scanWait--; approachField(p); return; }
             target = pickTarget(p);
@@ -468,7 +471,7 @@ public class Bot {
             if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
         } else {
             if (!walkTo(Vec3d.ofCenter(target))) { skip.add(target); target = null; return; } // lawa/dziura - pomiń ten blok
-            if (++walkTicks > 20 * 15) { skip.add(target); target = null; }
+            if (++walkTicks > 20 * 8) { skip.add(target); target = null; }
         }
     }
 
@@ -486,16 +489,21 @@ public class Bot {
             int z1 = Math.min(a.getZ(), b.getZ()), z2 = Math.max(a.getZ(), b.getZ());
             long vol = (long) (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1);
             if (vol > 300_000) { stop("Pole za duże (>300 000 bloków)"); return null; }
-            for (int x = x1; x <= x2; x++)
-                for (int y = y1; y <= y2; y++)
+            // Kolejność warstw (oś Y): najpierw 2. od dołu (y1+1), potem wyżej, a najniższa (y1) na samym końcu.
+            // Dzięki temu bot stoi na dolnej warstwie i nie wpada w dziurę / lawę pod polem.
+            int height = y2 - y1 + 1;
+            for (int i = 0; i < height && bestAny == null; i++) {
+                int y = (i < height - 1) ? y1 + 1 + i : y1;
+                for (int x = x1; x <= x2; x++)
                     for (int z = z1; z <= z2; z++) {
                         m.set(x, y, z);
                         if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                        if (skip.contains(m) || isPortalFrame(m)) continue;
+                        if (skip.contains(m) || isPortalFrame(m) || underFeet(p, m)) continue;
                         double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
                         if (d < da) { da = d; bestAny = m.toImmutable(); }
                         if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
                     }
+            }
         }
         BlockPos r = bestVis != null ? bestVis : bestAny;
         if (r == null && cfg.autoDetect) r = autoTarget(p);
@@ -513,11 +521,20 @@ public class Bot {
                 for (int dz = -16; dz <= 16; dz++) {
                     m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
                     if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                    if (skip.contains(m) || isPortalFrame(m)) continue;
+                    if (skip.contains(m) || isPortalFrame(m) || underFeet(p, m)) continue;
                     double d = m.getSquaredDistance(c);
                     if (d < bd) { bd = d; best = m.toImmutable(); }
                 }
         return best;
+    }
+
+    /** Blok bezpośrednio pod stopami gracza - jego wykopanie = upadek, więc nigdy go nie ruszamy. */
+    private boolean underFeet(ClientPlayerEntity p, BlockPos pos) {
+        int feetY = MathHelper.floor(p.getY() + 1e-3);
+        if (pos.getY() != feetY - 1) return false;
+        Box bb = p.getBoundingBox();
+        return pos.getX() >= MathHelper.floor(bb.minX) && pos.getX() <= MathHelper.floor(bb.maxX)
+                && pos.getZ() >= MathHelper.floor(bb.minZ) && pos.getZ() <= MathHelper.floor(bb.maxZ);
     }
 
     /** Obsydian przy bloku portalu to ramka - nie ruszamy, bo zepsujemy drogę powrotną. */
