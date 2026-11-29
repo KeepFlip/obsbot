@@ -55,7 +55,7 @@ public class ObsBotScreen extends Screen {
         ObsBotConfig cfg = ObsBotMod.cfg;
         Bot bot = ObsBotMod.bot;
 
-        int nRows = tab == 0 ? 7 : 2;
+        int nRows = tab == 0 ? 7 : 3;
         ph = 134 + nRows * 26 + 72;
         px = (width - W) / 2;
         py = Math.max(4, Math.min(24, (height - ph) / 2));
@@ -96,6 +96,7 @@ public class ObsBotScreen extends Screen {
         } else {
             addCycle("Stop przy HP <=", () -> cfg.minHealth + " HP", () -> cfg.minHealth = next(HP, cfg.minHealth), ry); ry += 26;
             addToggle("Stop przy lawie/dziurze", () -> cfg.lavaStop, () -> cfg.lavaStop = !cfg.lavaStop, ry); ry += 26;
+            addToggle("Nie kop ramki portalu", () -> cfg.protectFrame, () -> cfg.protectFrame = !cfg.protectFrame, ry); ry += 26;
         }
         rowsEnd = ry;
     }
