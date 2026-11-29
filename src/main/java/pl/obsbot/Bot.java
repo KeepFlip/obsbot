@@ -10,7 +10,6 @@ import net.minecraft.entity.ItemEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.tag.FluidTags;
-import net.minecraft.state.property.Properties;
 import net.minecraft.screen.GenericContainerScreenHandler;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
@@ -28,19 +27,12 @@ import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.ChunkStatus;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Map;
-import java.util.PriorityQueue;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Kolejność kopania w polu: najpierw 2. warstwa od dołu (Y+1), potem wyżej, najniższa warstwa na końcu;
- * bot nigdy nie kopie bloku pod własnymi stopami.
  * Cykl: /home (Domek #1) -> [enderchest: kilof] -> [skrzynka: obsydian] -> portal -> nether -> kopanie -> zbieranie -> /home -> ...
  * Błędy nie wyłączają bota: robi ponowienie cyklu (max 8 błędów pod rząd). Zatrzymuje się tylko przy twardych problemach
  * (brak kilofa, pełna skrzynka, rozłączenie, ręczny stop).
@@ -78,13 +70,6 @@ public class Bot {
     private final Set<Integer> ignoredItems = new HashSet<>();
     private int repairTicks, repairWait, collectId = -1, collectTicks;
     private boolean lowRepairTried;
-    private Integer autoBaseY;
-    private record PBlock(BlockPos pos, Direction.Axis axis) {}
-    private final List<PBlock> portalBlocks = new ArrayList<>();
-    private int obsSeen, frameSeen, underSeen, portalOutTicks;
-    private final List<BlockPos> path = new ArrayList<>();
-    private int pathIdx, pathAge;
-    private BlockPos pathFor;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
 
@@ -121,10 +106,8 @@ public class Bot {
         ignoredItems.clear();
         target = null;
         skip.clear();
-        autoBaseY = null;
-        pathFor = null;
         info("Start");
-        if (inNether()) { scanWait = 0; refreshPortalBlocks(); portalOutTicks = 0; go(Stage.MINE); } else go(Stage.HOME_SEND);
+        if (inNether()) { scanWait = 0; go(Stage.MINE); } else go(Stage.HOME_SEND);
     }
 
     public void stop(String why) {
@@ -405,12 +388,9 @@ public class Bot {
             cycles++;
             failCount = 0;
             skip.clear();
-            autoBaseY = null;
             target = null;
             scanWait = 0;
             mineTicks = walkTicks = 0;
-            refreshPortalBlocks();
-            portalOutTicks = 0;
             info("W Netherze - szukam obsydianu");
             go(Stage.MINE);
         }
@@ -447,8 +427,6 @@ public class Bot {
             return;
         }
         if (repairWait > 0) { repairWait--; return; }
-        if (portalBlocks.isEmpty() && ticks % 20 == 1) refreshPortalBlocks();
-        if (leavePortal(p)) return; // stoisz w portalu = po kilku sekundach wróci do Overworldu
         p.getInventory().selectedSlot = 0;
         if (cfg.repair && repairTicks >= cfg.repairMin * 1200) { sendRepair(p); repairWait = 10; return; }
         if (pickOk(p.getInventory().getStack(0))) {
@@ -467,7 +445,6 @@ public class Bot {
             target = null;
             scanWait = 0;
         }
-        if (target != null && underFeet(p, target)) { skip.add(target); target = null; } // stanął na celu - nie kop pod sobą
         if (target == null) {
             if (scanWait > 0) { scanWait--; approachField(p); return; }
             target = pickTarget(p);
@@ -477,136 +454,26 @@ public class Bot {
                 scanWait = 10;
                 if (ticks < 60) return;                              // chwila na załadowanie świata po portalu
                 if (!fieldLoaded() && ticks < 20 * 60) { approachField(p); return; } // pole jeszcze niezaładowane - idź w jego stronę
-                finishTrip("Brak celu - wracam /home (obsydian: " + obsSeen + ", ramka: " + frameSeen + ", pod nogami: " + underSeen + ", pominięte: " + skip.size() + ")");
+                finishTrip("Pole wykopane - wracam /home");
                 return;
             }
             info("Cel: obsydian " + target.toShortString());
         }
 
         BlockHitResult hit = rayTo(p, target);
-        if (hit == null) {
-            // cel zasłonięty innym obsydianem - kop zasłaniający blok zamiast pchać się w ścianę
-            BlockPos bl = blocker(p, target);
-            if (bl != null) { target = bl; mineTicks = walkTicks = 0; hit = rayTo(p, target); }
-        }
         if (hit != null && p.getEyePos().distanceTo(hit.getPos()) <= REACH) {
             lookAt(hit.getPos());
             mc.interactionManager.updateBlockBreakingProgress(target, hit.getSide());
             p.swingHand(Hand.MAIN_HAND);
             if (++mineTicks > 20 * 45) { skip.add(target); target = null; }
         } else {
-            info("Idę do " + target.toShortString() + " (odl. " + Math.round(p.getEyePos().distanceTo(Vec3d.ofCenter(target))) + ")");
-            if (!followPath(p, target)) { skip.add(target); target = null; pathFor = null; return; } // brak drogi / lawa - pomiń ten blok
-            if (++walkTicks > 20 * 25) { skip.add(target); target = null; pathFor = null; }
+            if (!walkTo(Vec3d.ofCenter(target))) { skip.add(target); target = null; return; } // lawa/dziura - pomiń ten blok
+            if (++walkTicks > 20 * 15) { skip.add(target); target = null; }
         }
-    }
-
-    // ---------- wyszukiwanie ścieżki (A*) ----------
-
-    private boolean freeCell(BlockPos pos) {
-        var st = mc.world.getBlockState(pos);
-        if (!st.getCollisionShape(mc.world, pos).isEmpty()) return false;
-        if (st.isOf(Blocks.NETHER_PORTAL) || st.isOf(Blocks.FIRE) || st.isOf(Blocks.SOUL_FIRE)) return false;
-        return !st.getFluidState().isIn(FluidTags.LAVA);
-    }
-
-    private boolean standable(BlockPos c) {
-        BlockPos d = c.down();
-        if (mc.world.getBlockState(d).getCollisionShape(mc.world, d).isEmpty()) return false;
-        if (mc.world.getBlockState(d).isOf(Blocks.MAGMA_BLOCK)) return false;
-        return freeCell(c) && freeCell(c.up());
-    }
-
-    /** Czy ze stanowiska c da się wykopać blok t (zasięg + brak przeszkody innej niż mineralny obsydian). */
-    private boolean goalOk(ClientPlayerEntity p, BlockPos c, BlockPos t) {
-        if (t.getX() == c.getX() && t.getZ() == c.getZ() && t.getY() == c.getY() - 1) return false; // pod stopami
-        Vec3d eye = new Vec3d(c.getX() + 0.5, c.getY() + 1.62, c.getZ() + 0.5);
-        Vec3d tc = Vec3d.ofCenter(t);
-        if (eye.distanceTo(tc) > 3.9) return false;
-        BlockHitResult r = mc.world.raycast(new RaycastContext(eye, tc,
-                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
-        if (r.getType() != HitResult.Type.BLOCK) return false;
-        BlockPos b = r.getBlockPos();
-        return b.equals(t) || (mc.world.getBlockState(b).isOf(Blocks.OBSIDIAN) && !skip.contains(b) && !isPortalFrame(b));
-    }
-
-    private record PNode(BlockPos pos, double f) {}
-
-    /** A* po blokach, na których można stanąć (chodzenie, wskakiwanie o 1, schodzenie o max 2). Zwraca stanowiska bez startu. */
-    private List<BlockPos> findPath(ClientPlayerEntity p, BlockPos t) {
-        BlockPos start = p.getBlockPos();
-        Vec3d tc = Vec3d.ofCenter(t);
-        Direction[] hd = {Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
-        int[] dys = {0, 1, -1, -2};
-        PriorityQueue<PNode> open = new PriorityQueue<>((x, y) -> Double.compare(x.f(), y.f()));
-        Map<Long, Double> g = new HashMap<>();
-        Map<Long, BlockPos> parent = new HashMap<>();
-        Set<Long> closed = new HashSet<>();
-        g.put(start.asLong(), 0.0);
-        open.add(new PNode(start, 0));
-        int expansions = 0;
-        while (!open.isEmpty() && expansions++ < 5000) {
-            BlockPos cur = open.poll().pos();
-            if (!closed.add(cur.asLong())) continue;
-            if (!cur.equals(start) && goalOk(p, cur, t)) {
-                List<BlockPos> out = new ArrayList<>();
-                BlockPos n = cur;
-                while (n != null && !n.equals(start)) { out.add(n); n = parent.get(n.asLong()); }
-                Collections.reverse(out);
-                return out;
-            }
-            double gc = g.get(cur.asLong());
-            for (Direction d : hd) {
-                BlockPos n = cur.offset(d);
-                for (int dy : dys) {
-                    BlockPos c = n.up(dy);
-                    if (Math.abs(c.getX() - start.getX()) > 48 || Math.abs(c.getZ() - start.getZ()) > 48) break;
-                    if (!standable(c)) continue;
-                    if (dy == 1 && !(freeCell(cur.up(2)))) continue;
-                    if (dy < 0 && !(freeCell(n) && freeCell(n.up()))) continue;
-                    double ng = gc + 1 + (dy != 0 ? 0.5 : 0);
-                    Double old = g.get(c.asLong());
-                    if (old != null && old <= ng) break;
-                    g.put(c.asLong(), ng);
-                    parent.put(c.asLong(), cur);
-                    double h = Math.max(0, Vec3d.ofBottomCenter(c).distanceTo(tc) - 4.0);
-                    open.add(new PNode(c, ng + h));
-                    break;
-                }
-            }
-        }
-        return null;
-    }
-
-    /** Idzie do stanowiska, z którego da się kopać cel. false = nie ma bezpiecznej drogi. */
-    private boolean followPath(ClientPlayerEntity p, BlockPos t) {
-        if (pathFor == null || !pathFor.equals(t) || ++pathAge > 40) {
-            pathAge = 0;
-            List<BlockPos> np = findPath(p, t);
-            if (np == null) {
-                pathFor = null;
-                // cel daleko (np. pole niezaładowane / inny koniec mapy) - idź prosto w jego stronę
-                double dx = t.getX() + 0.5 - p.getX(), dz = t.getZ() + 0.5 - p.getZ();
-                if (Math.hypot(dx, dz) > 40) return walkTo(Vec3d.ofCenter(t));
-                return false;
-            }
-            pathFor = t;
-            path.clear();
-            path.addAll(np);
-            pathIdx = 0;
-        }
-        while (pathIdx < path.size()) {
-            BlockPos n = path.get(pathIdx);
-            double dx = p.getX() - (n.getX() + 0.5), dz = p.getZ() - (n.getZ() + 0.5);
-            if (Math.abs(p.getY() - n.getY()) < 1.2 && dx * dx + dz * dz < 0.12) pathIdx++; else break;
-        }
-        if (pathIdx >= path.size()) return true; // na miejscu - kopanie przejmie w następnym ticku
-        return walkTo(Vec3d.ofBottomCenter(path.get(pathIdx)));
     }
 
     /** Pole z /pole-1 i /pole-2 ma pierwszeństwo; gdy puste lub niezaładowane, szuka obsydianu wokół siebie. */
     private BlockPos pickTarget(ClientPlayerEntity p) {
-        obsSeen = frameSeen = underSeen = 0;
         BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
         Vec3d eye = p.getEyePos();
         BlockPos bestVis = null, bestAny = null;
@@ -619,127 +486,42 @@ public class Bot {
             int z1 = Math.min(a.getZ(), b.getZ()), z2 = Math.max(a.getZ(), b.getZ());
             long vol = (long) (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1);
             if (vol > 300_000) { stop("Pole za duże (>300 000 bloków)"); return null; }
-            // Kolejność warstw (oś Y): najpierw 2. od dołu (y1+1), potem wyżej, a najniższa (y1) na samym końcu.
-            // Dzięki temu bot stoi na dolnej warstwie i nie wpada w dziurę / lawę pod polem.
-            int height = y2 - y1 + 1;
-            for (int i = 0; i < height && bestAny == null; i++) {
-                int y = (i < height - 1) ? y1 + 1 + i : y1;
-                for (int x = x1; x <= x2; x++)
+            for (int x = x1; x <= x2; x++)
+                for (int y = y1; y <= y2; y++)
                     for (int z = z1; z <= z2; z++) {
                         m.set(x, y, z);
                         if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                        obsSeen++;
-                        if (skip.contains(m)) continue;
-                        if (isPortalFrame(m)) { frameSeen++; continue; }
-                        if (underFeet(p, m)) { underSeen++; continue; }
+                        if (skip.contains(m) || isPortalFrame(m)) continue;
                         double d = eye.squaredDistanceTo(Vec3d.ofCenter(m));
                         if (d < da) { da = d; bestAny = m.toImmutable(); }
                         if (d < REACH * REACH && d < dv && rayTo(p, m) != null) { dv = d; bestVis = m.toImmutable(); }
                     }
-            }
         }
         BlockPos r = bestVis != null ? bestVis : bestAny;
         if (r == null && cfg.autoDetect) r = autoTarget(p);
         return r;
     }
 
-    /** Samodzielne wykrywanie obsydianu w promieniu 16 bloków (bez ramek portali). Też w kolejności Y:
-     *  najpierw 2. warstwa od dołu, potem wyżej, najniższa na końcu (dół ustalany raz na kurs). */
+    /** Samodzielne wykrywanie obsydianu w promieniu 16 bloków (z pominięciem ramek portali). */
     private BlockPos autoTarget(ClientPlayerEntity p) {
         BlockPos c = p.getBlockPos();
-        BlockPos.Mutable m = new BlockPos.Mutable();
-        if (autoBaseY == null) {
-            int min = Integer.MAX_VALUE;
-            for (int dx = -16; dx <= 16; dx++)
-                for (int dy = -8; dy <= 8; dy++)
-                    for (int dz = -16; dz <= 16; dz++) {
-                        m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
-                        if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN) || isPortalFrame(m)) continue;
-                        if (m.getY() < min) min = m.getY();
-                    }
-            if (min == Integer.MAX_VALUE) return null;
-            autoBaseY = min;
-        }
-        int base = autoBaseY;
         BlockPos best = null;
-        int br = Integer.MAX_VALUE;
         double bd = Double.MAX_VALUE;
+        BlockPos.Mutable m = new BlockPos.Mutable();
         for (int dx = -16; dx <= 16; dx++)
             for (int dy = -8; dy <= 8; dy++)
                 for (int dz = -16; dz <= 16; dz++) {
                     m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
                     if (!mc.world.getBlockState(m).isOf(Blocks.OBSIDIAN)) continue;
-                    obsSeen++;
-                    if (skip.contains(m)) continue;
-                    if (isPortalFrame(m)) { frameSeen++; continue; }
-                    if (underFeet(p, m)) { underSeen++; continue; }
-                    int y = m.getY();
-                    int rank = y == base ? 1000 : y < base ? 1001 : y - base - 1;
+                    if (skip.contains(m) || isPortalFrame(m)) continue;
                     double d = m.getSquaredDistance(c);
-                    if (rank < br || (rank == br && d < bd)) { br = rank; bd = d; best = m.toImmutable(); }
+                    if (d < bd) { bd = d; best = m.toImmutable(); }
                 }
         return best;
     }
 
-    /** Blok bezpośrednio pod stopami gracza - jego wykopanie = upadek, więc nigdy go nie ruszamy. */
-    private boolean underFeet(ClientPlayerEntity p, BlockPos pos) {
-        int feetY = MathHelper.floor(p.getY() + 1e-3);
-        if (pos.getY() != feetY - 1) return false;
-        Box bb = p.getBoundingBox();
-        return pos.getX() >= MathHelper.floor(bb.minX) && pos.getX() <= MathHelper.floor(bb.maxX)
-                && pos.getZ() >= MathHelper.floor(bb.minZ) && pos.getZ() <= MathHelper.floor(bb.maxZ);
-    }
-
-    /** Wychodzi z portalu na bok (prostopadle do jego płaszczyzny), żeby nie przeniosło z powrotem do Overworldu. */
-    private boolean leavePortal(ClientPlayerEntity p) {
-        if (!inPortal(p) || ++portalOutTicks > 400) return false;
-        BlockPos b = p.getBlockPos();
-        var st = mc.world.getBlockState(b);
-        if (!st.isOf(Blocks.NETHER_PORTAL)) st = mc.world.getBlockState(b.up());
-        Direction.Axis ax = st.contains(Properties.HORIZONTAL_AXIS) ? st.get(Properties.HORIZONTAL_AXIS) : Direction.Axis.X;
-        Direction d = ax == Direction.Axis.X ? Direction.SOUTH : Direction.EAST;
-        if (!passable(b.offset(d, 1)) || !passable(b.offset(d, 2))) d = d.getOpposite();
-        walkTo(new Vec3d(p.getX() + d.getOffsetX() * 3, p.getY(), p.getZ() + d.getOffsetZ() * 3));
-        return true;
-    }
-
-    private boolean passable(BlockPos pos) {
-        return mc.world.getBlockState(pos).getCollisionShape(mc.world, pos).isEmpty()
-                && mc.world.getBlockState(pos.up()).getCollisionShape(mc.world, pos.up()).isEmpty();
-    }
-
-    /** Zapamiętuje bloki portalu wokół gracza (do ochrony całej ramki, łącznie z narożnikami). */
-    private void refreshPortalBlocks() {
-        ClientPlayerEntity p = mc.player;
-        portalBlocks.clear();
-        if (p == null || mc.world == null) return;
-        BlockPos c = p.getBlockPos();
-        BlockPos.Mutable m = new BlockPos.Mutable();
-        for (int dx = -12; dx <= 12; dx++)
-            for (int dy = -8; dy <= 8; dy++)
-                for (int dz = -12; dz <= 12; dz++) {
-                    m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
-                    var st = mc.world.getBlockState(m);
-                    if (st.isOf(Blocks.NETHER_PORTAL)) {
-                        Direction.Axis ax = st.contains(Properties.HORIZONTAL_AXIS) ? st.get(Properties.HORIZONTAL_AXIS) : Direction.Axis.X;
-                        portalBlocks.add(new PBlock(m.toImmutable(), ax));
-                    }
-                }
-    }
-
-    /** Ramka portalu: obsydian w płaszczyźnie portalu, w odległości <= 1 (także po skosie = narożniki) od bloku portalu.
-     *  Obsydian przed/za portalem (poza płaszczyzną) NIE jest ramką. */
+    /** Obsydian przy bloku portalu to ramka - nie ruszamy, bo zepsujemy drogę powrotną. */
     private boolean isPortalFrame(BlockPos pos) {
-        if (!cfg.protectFrame) return false; // domyślnie bot kopie też obsydian ramki portalu (wraca przez /home)
-        for (PBlock q : portalBlocks) {
-            BlockPos b = q.pos();
-            if (Math.abs(b.getY() - pos.getY()) > 1) continue;
-            if (q.axis() == Direction.Axis.X) {
-                if (pos.getZ() == b.getZ() && Math.abs(b.getX() - pos.getX()) <= 1) return true;
-            } else {
-                if (pos.getX() == b.getX() && Math.abs(b.getZ() - pos.getZ()) <= 1) return true;
-            }
-        }
         for (Direction d : Direction.values()) {
             if (mc.world.getBlockState(pos.offset(d)).isOf(Blocks.NETHER_PORTAL)) return true;
         }
@@ -830,21 +612,9 @@ public class Bot {
 
     private BlockHitResult rayTo(ClientPlayerEntity p, BlockPos t) {
         BlockHitResult r = mc.world.raycast(new RaycastContext(p.getEyePos(), Vec3d.ofCenter(t),
-                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
+                RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, p));
         if (r.getType() == HitResult.Type.BLOCK && r.getBlockPos().equals(t)) return r;
         return null;
-    }
-
-    /** Pierwszy blok obsydianu na linii do celu (w zasięgu, nie ramka, nie pod stopami) albo null. */
-    private BlockPos blocker(ClientPlayerEntity p, BlockPos t) {
-        BlockHitResult r = mc.world.raycast(new RaycastContext(p.getEyePos(), Vec3d.ofCenter(t),
-                RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, p));
-        if (r.getType() != HitResult.Type.BLOCK) return null;
-        BlockPos b = r.getBlockPos();
-        if (b.equals(t) || !mc.world.getBlockState(b).isOf(Blocks.OBSIDIAN)) return null;
-        if (skip.contains(b) || isPortalFrame(b) || underFeet(p, b)) return null;
-        if (p.getEyePos().distanceTo(Vec3d.ofCenter(b)) > REACH) return null;
-        return b;
     }
 
     private void lookAt(Vec3d t) {
