@@ -4,6 +4,7 @@ import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.entity.ItemEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.tag.FluidTags;
@@ -16,6 +17,7 @@ import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
@@ -23,6 +25,7 @@ import net.minecraft.world.RaycastContext;
 import net.minecraft.world.World;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -34,7 +37,7 @@ public class Bot {
         OFF("Wyłączony"), HOME_SEND("Wysyłam /home"), HOME_MENU("Menu /home"), HOME_WAIT("Czekam po /home"),
         HOME_DECIDE("Sprawdzam stan"), WALK_ENDER("Idę do enderchesta"), ENDER("Enderchest"),
         WALK_CHEST("Idę do skrzynki"), CHEST("Odkładam obsydian"), TO_PORTAL("Idę do portalu"),
-        PORTAL_WAIT("Czekam w portalu"), NETHER_WAIT("Nether - ładowanie"), MINE("Kopię obsydian");
+        PORTAL_WAIT("Czekam w portalu"), NETHER_WAIT("Nether - ładowanie"), COLLECT("Zbieram obsydian z podłogi"), MINE("Kopię obsydian");
 
         public final String label;
         Stage(String l) { label = l; }
@@ -56,6 +59,9 @@ public class Bot {
     private boolean enderTried, chestTried, walking;
     private final Set<BlockPos> skip = new HashSet<>();
     private final Set<Integer> tried = new HashSet<>();
+    private final Set<Integer> ignoredItems = new HashSet<>();
+    private int repairTicks, repairWait, collectId = -1, collectTicks;
+    private boolean lowRepairTried;
 
     public Bot(ObsBotConfig cfg) { this.cfg = cfg; }
 
@@ -83,6 +89,10 @@ public class Bot {
         p.getInventory().selectedSlot = 0;
         retries = 0;
         enderTried = chestTried = false;
+        repairTicks = 0;
+        repairWait = 0;
+        lowRepairTried = false;
+        ignoredItems.clear();
         target = null;
         skip.clear();
         info("Start");
@@ -113,6 +123,7 @@ public class Bot {
         if (p.getHealth() + p.getAbsorptionAmount() <= cfg.minHealth) { stop("Niskie HP - stop!"); return; }
 
         ticks++;
+        repairTicks++;
         walking = false;
 
         switch (stage) {
@@ -127,6 +138,7 @@ public class Bot {
             case TO_PORTAL -> toPortal(p);
             case PORTAL_WAIT -> portalWait(p);
             case NETHER_WAIT -> netherWait();
+            case COLLECT -> collect(p);
             case MINE -> mine(p);
             default -> { }
         }
@@ -137,6 +149,7 @@ public class Bot {
 
     private void goHome(String why) {
         info(why);
+        lowRepairTried = false;
         enderTried = false;
         chestTried = false;
         target = null;
@@ -185,13 +198,16 @@ public class Bot {
     }
 
     private void homeDecide(ClientPlayerEntity p) {
+        if (repairWait > 0) { repairWait--; return; }
         if (inNether()) { // teleport nie zadziałał
             if (++retries > 3) stop("/home nie przeniósł z Nethera");
             else go(Stage.HOME_SEND);
             return;
         }
         retries = 0;
+        if (cfg.repair && repairTicks >= cfg.repairMin * 1200) { sendRepair(p); repairWait = 20; return; }
         if (!pickOk(p.getInventory().getStack(0))) {
+            if (cfg.repair && !lowRepairTried) { lowRepairTried = true; sendRepair(p); repairWait = 30; return; }
             if (cfg.enderPos() == null) { stop("Kilof <= 50 użyć - ustaw enderchest (/enderchest)"); return; }
             if (enderTried) { stop("Brak kilofa z >50 użyciami (enderchest)"); return; }
             enderTried = true;
@@ -345,10 +361,18 @@ public class Bot {
             if (ticks > 200) goHome("Nie jestem w Netherze - wracam");
             return;
         }
-        if (!pickOk(p.getInventory().getStack(0))) { goHome("Kilof <= 50 użyć - odkładam"); return; }
-        if (needDeposit(p)) { goHome("Ekwipunek pełny - odkładam obsydian"); return; }
-        if (emptySlots(p) == 0) { stop("Pełny ekwipunek (bez obsydianu)"); return; }
+        if (repairWait > 0) { repairWait--; return; }
         p.getInventory().selectedSlot = 0;
+        if (cfg.repair && repairTicks >= cfg.repairMin * 1200) { sendRepair(p); repairWait = 10; return; }
+        if (pickOk(p.getInventory().getStack(0))) {
+            lowRepairTried = false;
+        } else {
+            if (cfg.repair && !lowRepairTried) { lowRepairTried = true; sendRepair(p); repairWait = 30; return; }
+            finishTrip("Kilof <= 50 użyć - odkładam");
+            return;
+        }
+        if (needDeposit(p)) { finishTrip("Ekwipunek pełny - odkładam obsydian"); return; }
+        if (emptySlots(p) == 0) { stop("Pełny ekwipunek (bez obsydianu)"); return; }
 
         if (target != null && !mc.world.getBlockState(target).isOf(Blocks.OBSIDIAN)) {
             mined++;
@@ -358,7 +382,7 @@ public class Bot {
             target = pickTarget(p);
             mineTicks = walkTicks = 0;
             if (stage == Stage.OFF) return;
-            if (target == null) { goHome("Pole wykopane - wracam /home"); return; }
+            if (target == null) { finishTrip("Pole wykopane - wracam /home"); return; }
         }
 
         BlockHitResult hit = rayTo(p, target);
@@ -398,6 +422,65 @@ public class Bot {
         return bestVis != null ? bestVis : bestAny;
     }
 
+    // ---------- zbieranie obsydianu z podłogi ----------
+
+    /** Przed /home: jeśli na ziemi leży obsydian, zbierz go. */
+    private void finishTrip(String why) {
+        info(why);
+        if (cfg.collect && inNether() && canPickup(mc.player) && !nearbyObsidian(mc.player).isEmpty()) {
+            ignoredItems.clear();
+            collectId = -1;
+            target = null;
+            go(Stage.COLLECT);
+        } else {
+            goHome(why);
+        }
+    }
+
+    private void collect(ClientPlayerEntity p) {
+        if (!inNether() || !canPickup(p) || ticks > 20 * 30) { goHome("Zebrano obsydian z podłogi"); return; }
+        List<ItemEntity> items = nearbyObsidian(p);
+        if (items.isEmpty()) { goHome("Zebrano obsydian z podłogi"); return; }
+        ItemEntity best = null;
+        double bd = Double.MAX_VALUE;
+        for (ItemEntity e : items) {
+            double d = p.squaredDistanceTo(e);
+            if (d < bd) { bd = d; best = e; }
+        }
+        if (collectId != best.getId()) { collectId = best.getId(); collectTicks = 0; }
+        if (++collectTicks > 20 * 6) { ignoredItems.add(best.getId()); collectId = -1; return; }
+        if (!walkTo(best.getPos(), false)) { ignoredItems.add(best.getId()); collectId = -1; }
+    }
+
+    private List<ItemEntity> nearbyObsidian(ClientPlayerEntity p) {
+        BlockPos a = cfg.pole1Pos(), b = cfg.pole2Pos();
+        Box box;
+        if (a != null && b != null) {
+            box = new Box(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()),
+                    Math.max(a.getX(), b.getX()) + 1, Math.max(a.getY(), b.getY()) + 1, Math.max(a.getZ(), b.getZ()) + 1).expand(8);
+        } else {
+            box = p.getBoundingBox().expand(16);
+        }
+        return mc.world.getEntitiesByClass(ItemEntity.class, box,
+                e -> e.getStack().isOf(Items.OBSIDIAN) && !ignoredItems.contains(e.getId()));
+    }
+
+    private boolean canPickup(ClientPlayerEntity p) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = p.getInventory().getStack(i);
+            if (s.isEmpty()) return true;
+            if (s.isOf(Items.OBSIDIAN) && s.getCount() < s.getMaxCount()) return true;
+        }
+        return false;
+    }
+
+    private void sendRepair(ClientPlayerEntity p) {
+        p.getInventory().selectedSlot = 0;
+        p.networkHandler.sendChatCommand("repair");
+        repairTicks = 0;
+        info("Wysłano /repair");
+    }
+
     // ---------- pomocnicze ----------
 
     private BlockHitResult rayTo(ClientPlayerEntity p, BlockPos t) {
@@ -416,7 +499,10 @@ public class Bot {
         p.setPitch((float) -(MathHelper.atan2(dy, h) * 180.0 / Math.PI));
     }
 
-    private void walkTo(Vec3d t) {
+    private void walkTo(Vec3d t) { walkTo(t, true); }
+
+    /** false = niebezpieczeństwo (lawa/dziura); przy hardStop bot zatrzymuje się całkiem. */
+    private boolean walkTo(Vec3d t, boolean hardStop) {
         ClientPlayerEntity p = mc.player;
         double dx = t.x - p.getX(), dz = t.z - p.getZ();
         float yaw = (float) (MathHelper.atan2(dz, dx) * 180.0 / Math.PI) - 90f;
@@ -424,12 +510,13 @@ public class Bot {
         p.setPitch(10f);
         double r = Math.toRadians(yaw);
         if (cfg.lavaStop && danger(p, -Math.sin(r), Math.cos(r))) {
-            stop("Lawa/dziura przed botem - stop!");
-            return;
+            if (hardStop) stop("Lawa/dziura przed botem - stop!"); else release();
+            return false;
         }
         mc.options.forwardKey.setPressed(true);
         mc.options.jumpKey.setPressed(p.horizontalCollision && p.isOnGround());
         walking = true;
+        return true;
     }
 
     private boolean danger(ClientPlayerEntity p, double dx, double dz) {
