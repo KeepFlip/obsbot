@@ -598,6 +598,7 @@ public class Bot {
     /** Ramka portalu: obsydian w płaszczyźnie portalu, w odległości <= 1 (także po skosie = narożniki) od bloku portalu.
      *  Obsydian przed/za portalem (poza płaszczyzną) NIE jest ramką. */
     private boolean isPortalFrame(BlockPos pos) {
+        if (!cfg.protectFrame) return false; // domyślnie bot kopie też obsydian ramki portalu (wraca przez /home)
         for (PBlock q : portalBlocks) {
             BlockPos b = q.pos();
             if (Math.abs(b.getY() - pos.getY()) > 1) continue;
