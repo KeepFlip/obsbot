@@ -194,6 +194,12 @@ public class Bot {
         repairTicks++;
         walking = false;
 
+        // /repair co ustawiony czas - w KAŻDYM etapie (dopóki nie jest otwarte żadne menu)
+        if (cfg.repair && repairTicks >= cfg.repairMin * 1200 && mc.currentScreen == null) {
+            if (p.getInventory().selectedSlot != 0) p.getInventory().selectedSlot = 0; // najpierw zsynchronizuj slot z serwerem
+            else sendRepair(p);
+        }
+
         switch (stage) {
             case RECOVER -> recover(p);
             case HOME_SEND -> homeSend(p);
@@ -280,7 +286,6 @@ public class Bot {
             return;
         }
         retries = 0;
-        if (cfg.repair && repairTicks >= cfg.repairMin * 1200) { sendRepair(p); repairWait = 20; return; }
         if (!pickOk(p.getInventory().getStack(0))) {
             if (cfg.repair && !lowRepairTried) { lowRepairTried = true; sendRepair(p); repairWait = 30; return; }
             if (cfg.enderPos() == null) { stop("Kilof <= 50 użyć - ustaw enderchest (/enderchest)"); return; }
@@ -481,7 +486,6 @@ public class Bot {
         }
         if (repairWait > 0) { repairWait--; return; }
         p.getInventory().selectedSlot = 0;
-        if (cfg.repair && repairTicks >= cfg.repairMin * 1200) { sendRepair(p); repairWait = 10; return; }
         if (pickOk(p.getInventory().getStack(0))) {
             lowRepairTried = false;
         } else {
@@ -784,6 +788,7 @@ public class Bot {
         p.networkHandler.sendChatCommand("repair");
         repairTicks = 0;
         info("Wysłano /repair");
+        p.sendMessage(Text.literal("[ObsBot] Wysłano /repair").formatted(Formatting.GRAY), false);
     }
 
     // ---------- pomocnicze ----------
