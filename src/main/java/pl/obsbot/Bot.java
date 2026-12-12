@@ -2,6 +2,8 @@ package pl.obsbot;
 
 import net.minecraft.block.Blocks;
 import net.minecraft.block.BlockState;
+import net.minecraft.block.ChestBlock;
+import net.minecraft.block.EnderChestBlock;
 import net.minecraft.block.NetherPortalBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.DeathScreen;
@@ -145,6 +147,7 @@ public class Bot {
         if (mc.player != null && mc.currentScreen instanceof GenericContainerScreen) mc.player.closeHandledScreen();
         if (++failCount > MAX_FAILS) { stop("Za dużo błędów pod rząd: " + why); return; }
         warn(why + " - ponawiam (" + failCount + "/" + MAX_FAILS + ")");
+        if (mc.player != null) mc.player.sendMessage(Text.literal("[ObsBot] " + why).formatted(Formatting.YELLOW), false);
         go(Stage.RECOVER);
     }
 
@@ -314,16 +317,35 @@ public class Bot {
         if (!walkTo(c)) fail("Lawa/dziura przed botem");
     }
 
-    /** true gdy kontener jest otwarty i zsynchronizowany */
+    /**
+     * true gdy kontener jest otwarty i zsynchronizowany.
+     * Próby klikania naprzemiennie (co 1 s): raz jak prawdziwy gracz (celowanie + kliknięcie w ścianę bloku),
+     * raz wariant dawny (kliknięcie w środek bloku w tym samym ticku co obrót) - działa jedno albo drugie, zależnie od serwera.
+     */
     private boolean containerReady(BlockPos pos) {
         ClientPlayerEntity p = mc.player;
         if (!(mc.currentScreen instanceof GenericContainerScreen)) {
-            if (ticks == 1 || ticks % 40 == 0) {
-                Vec3d c = Vec3d.ofCenter(pos);
-                lookAt(c);
-                mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, new BlockHitResult(c, Direction.UP, pos, false));
+            BlockState st = mc.world.getBlockState(pos);
+            if (ticks == 1 && !(st.getBlock() instanceof ChestBlock) && !(st.getBlock() instanceof EnderChestBlock) && !st.isOf(Blocks.BARREL)) {
+                fail("W zapisanym miejscu " + pos.toShortString() + " nie ma skrzynki (jest: " + st.getBlock().getTranslationKey() + "). Ustaw ją ponownie komendą");
+                return false;
             }
-            if (ticks > 200) fail("Nie mogę otworzyć skrzyni");
+            BlockHitResult face = rayTo(p, pos);
+            Vec3d aim = face != null ? face.getPos() : Vec3d.ofCenter(pos);
+            lookAt(aim);
+            if (ticks % 20 == 4) {
+                int attempt = ticks / 20;
+                BlockHitResult use = (attempt % 2 == 0 && face != null)
+                        ? face
+                        : new BlockHitResult(Vec3d.ofCenter(pos), Direction.UP, pos, false);
+                mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, use);
+                p.swingHand(Hand.MAIN_HAND);
+            }
+            if (ticks > 200) {
+                double dist = p.getEyePos().distanceTo(Vec3d.ofCenter(pos));
+                fail(String.format(java.util.Locale.ROOT, "Nie mogę otworzyć skrzyni %s (dystans %.1f, nad nią: %s, ściana widoczna: %s)",
+                        pos.toShortString(), dist, mc.world.getBlockState(pos.up()).getBlock().getTranslationKey(), face != null ? "tak" : "nie"));
+            }
             return false;
         }
         return ++sub > 8;
