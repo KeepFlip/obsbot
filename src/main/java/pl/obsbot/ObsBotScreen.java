@@ -204,7 +204,7 @@ public class ObsBotScreen extends Screen {
         // stopka
         int fy = rowsEnd + 2;
         ctx.fill(x, fy, x + w, fy + 1, 0x40FFFFFF);
-        if (!bot.msg.isEmpty()) ctx.drawText(textRenderer, bot.msg, x, fy + 9, bot.msgError ? 0xFFFF5555 : 0xFF55FF55, true);
+        if (!bot.msg.isEmpty()) ctx.drawText(textRenderer, textRenderer.trimToWidth(bot.msg, w), x, fy + 9, bot.msgError ? 0xFFFF5555 : 0xFF55FF55, true);
         ctx.drawText(textRenderer, "Etap: " + bot.stage.label, x, fy + 21, GRAY, true);
         ctx.drawText(textRenderer, "Wykopano: " + bot.mined + "  ·  Cykle: " + bot.cycles, x, fy + 33, GRAY, true);
         String setup = "Pole: " + ok(cfg.pole1 != null && cfg.pole2 != null)
